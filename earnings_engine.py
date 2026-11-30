@@ -125,3 +125,32 @@ def add_earnings_columns(candidates: pd.DataFrame, earnings: dict, today: date =
         for value in dates
     ]
     return result
+
+
+def nasdaq_earnings_by_symbol(start: date, end: date, fetch=None) -> dict:
+    """{symbol: [dates]} from Nasdaq's calendar for every weekday from start to end, past or future.
+
+    Unlike the cached upcoming calendar this keeps every report date (the day-trade replay needs the
+    first one after each alert) and skips a failed day instead of failing the whole range.
+    """
+    fetch = fetch or (lambda day: requests.get(
+        NASDAQ_EARNINGS_URL, params={"date": day.isoformat()}, headers=NASDAQ_HEADERS, timeout=15,
+    ).json())
+    dates, failures, day = {}, 0, start
+    while day <= end and failures < NASDAQ_MAX_CONSECUTIVE_FAILURES:
+        if day.weekday() < 5:
+            try:
+                for symbol in parse_nasdaq_earnings(fetch(day)):
+                    dates.setdefault(symbol.upper(), []).append(day.isoformat())
+                failures = 0
+            except Exception as error:
+                print(f"Nasdaq earnings calendar failed for {day}: {_safe_error(error)}")
+                failures += 1
+        day += timedelta(days=1)
+    return dates
+
+
+def next_report(calendar: dict, symbol: str, on_or_after: str):
+    """The first report date of `symbol` on or after the given YYYY-MM-DD, or None."""
+    upcoming = [day for day in calendar.get(str(symbol).upper(), []) if day >= on_or_after]
+    return min(upcoming) if upcoming else None

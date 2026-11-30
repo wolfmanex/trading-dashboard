@@ -1407,8 +1407,10 @@ with track_tab:
         st.caption(
             "Every large-cap day-trade breakout sent to Telegram, replayed each evening from the alert price through the "
             "regular-session bars since: a trade closes at its stop or its target, whichever came first (the stop when "
-            "one bar reached both, the bar's open when it gapped through), and stays open across days until then, or "
-            f"until the close {MAX_HOLD_DAYS} trading days after the alert (Time). "
+            "one bar reached both, the bar's open when it gapped through). At each close it is also closed when it isn't "
+            "in profit (Bell), when the company reports before the next session (Earnings), or "
+            f"{MAX_HOLD_DAYS} trading days after the alert (Time). Trades closed under an older rule are replayed under "
+            "this one while 5-minute bars still reach back to them. "
             "Close R is what it would have made flat at the alert day's close (the old rule). Results are in R."
         )
         if daytrade_log_error is not None:
@@ -1431,11 +1433,17 @@ with track_tab:
                 )
                 st.caption(
                     f"{dt_summary['trades']} closed: {dt_summary['target_pct']}% at target, {dt_summary['stop_pct']}% stopped out, "
+                    f"{dt_summary['bell_pct']}% out at the bell, {dt_summary['earnings_pct']}% before earnings, "
                     f"{dt_summary['time_pct']}% out on time"
                     f"{held}.{old_rule} Fewer than 30 closed trades is still mostly noise."
                 )
+            # Text columns that older rows never logged show blank rather than "None".
+            dt_view = daytrade_log.sort_values(["Date", "Time"], ascending=False).copy()
+            for column in ("Exit Date", "Trigger Level", "Earnings", "AI Grade", "AI Reason", "Exit Rule"):
+                if column in dt_view:
+                    dt_view[column] = dt_view[column].fillna("")
             st.dataframe(
-                daytrade_log.sort_values(["Date", "Time"], ascending=False), hide_index=True, width="stretch",
+                dt_view, hide_index=True, width="stretch",
                 column_config={
                     "Price": st.column_config.NumberColumn("Alert Price", format="$%.2f"),
                     "Trigger": st.column_config.NumberColumn("Trigger", format="$%.2f"),

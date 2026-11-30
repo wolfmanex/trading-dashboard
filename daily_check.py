@@ -182,8 +182,8 @@ def download_open_trade_bars(alerts: pd.DataFrame, today: str) -> dict:
     5-minute bars while the oldest open alert is inside Yahoo's 60-day window for them, hourly bars
     (two years back) for older ones.
     """
-    from daytrade_alerts import is_closed
-    pending = alerts[~is_closed(alerts) & (alerts["Outcome"] != "Invalid") & (alerts["Date"] <= today)]
+    from daytrade_alerts import needs_replay
+    pending = alerts[needs_replay(alerts, today)]
     if pending.empty:
         return {}
     bars = {}
@@ -202,11 +202,28 @@ def download_open_trade_bars(alerts: pd.DataFrame, today: str) -> dict:
     return bars
 
 
+def replay_earnings_calendar(alerts: pd.DataFrame, today: str) -> dict:
+    """Report dates for the replayed trades that didn't log one (alerts sent before 30 Nov 2026)."""
+    from daytrade_alerts import needs_replay
+    from earnings_engine import nasdaq_earnings_by_symbol
+    pending = alerts[needs_replay(alerts, today) & alerts["Earnings"].isna()]
+    if pending.empty:
+        return {}
+    start = pd.Timestamp(pending["Date"].min()).date()
+    try:
+        return nasdaq_earnings_by_symbol(start, pd.Timestamp(today).date() + timedelta(days=8))
+    except Exception as error:
+        print(f"Earnings calendar for the replay failed: {error}")
+        return {}
+
+
 def daytrade_lines(daytrade_path: str, today: str) -> list:
-    """Replay the still-open day-trade alerts (today's and carried-over ones), save them, and report them."""
+    """Replay the day-trade alerts still open or closed under an older rule, save them, and report them."""
     alerts = read_alerts(daytrade_path)
     if not alerts.empty:
-        alerts = score_alerts(alerts, today, download_open_trade_bars(alerts, today))
+        alerts = score_alerts(
+            alerts, today, download_open_trade_bars(alerts, today), replay_earnings_calendar(alerts, today),
+        )
         alerts.to_csv(daytrade_path, index=False)
     return daytrade_recap_lines(alerts, today)
 

@@ -339,46 +339,68 @@ def rank_daytrade_candidates(
 
 OPEN_TRADE = "Open"
 TIME_EXIT = "Time"
-CLOSED_OUTCOMES = ("Target", "Stop", TIME_EXIT)
+BELL_EXIT = "Bell"          # out at the close because the trade was not in profit
+EARNINGS_EXIT = "Earnings"  # out at the close before the company reports
+CLOSED_OUTCOMES = ("Target", "Stop", TIME_EXIT, BELL_EXIT, EARNINGS_EXIT)
 # A carried trade that has reached neither level by the close of this many trading days after the
 # alert day is closed there, so capital isn't tied up in trades that went nowhere.
 MAX_HOLD_DAYS = 5
+# Bumped whenever the replay rules change, so the recap replays older trades once under the new rules.
+EXIT_RULE = "v3: hold overnight only in profit, never into earnings"
+
+
+def next_trading_day(day: str) -> str:
+    from datetime import date, timedelta
+    from market_calendar import is_trading_day
+    current = date.fromisoformat(str(day)) + timedelta(days=1)
+    while not is_trading_day(current):
+        current += timedelta(days=1)
+    return current.isoformat()
 
 
 def evaluate_daytrade(
     entry: float, stop: float, target: float, bars_after: pd.DataFrame, max_hold_days: int = MAX_HOLD_DAYS,
+    earnings_date: str = None, hold_only_if_up: bool = True, last_day_complete: bool = True,
 ) -> dict:
     """Play an alerted trade forward through the regular-session bars since the alert, across days.
 
-    The trade closes at the stop or the target, whichever the bars reach first (the stop when one bar
-    spans both, to stay conservative). A bar that opens through a level, such as a gap the next morning,
-    fills at that bar's open. With neither reached by the close of the max_hold_days-th trading day after
-    the alert day, it closes there ("Time"). Until then it is "Open", marked at the last close.
-    R is measured from the alert price.
+    Within a day the trade closes at the stop or the target, whichever the bars reach first (the stop
+    when one bar spans both, to stay conservative); a bar that opens through a level, such as a gap the
+    next morning, fills at that bar's open. At each day's close it is closed when:
+    - it is not in profit (hold_only_if_up): "Bell". Losing trades held overnight kept losing
+      (2-27 Nov 2026), and the overnight gaps through stops were the biggest losses;
+    - the company reports before the next session (earnings_date, YYYY-MM-DD): "Earnings";
+    - it is the max_hold_days-th trading day after the alert day: "Time".
+    Otherwise it is "Open", marked at the last close. `last_day_complete` False leaves the last day's
+    close rules unapplied (the session may still be trading). R is measured from the alert price.
     """
     risk = entry - stop
     if risk <= 0:
         return {"Outcome": "Invalid", "Exit": None, "R": None, "Exit Date": None}
     bars = bars_after if bars_after is not None else pd.DataFrame()
-    outcome, exit_price, exit_date = OPEN_TRADE, entry, None
-    days_seen = []
-    for timestamp, bar in bars.iterrows():
-        bar_open = float(bar["Open"]) if "Open" in bar and pd.notna(bar["Open"]) else None
-        bar_date = timestamp.date().isoformat() if hasattr(timestamp, "date") else None
-        if bar_date is not None and bar_date not in days_seen:
-            if max_hold_days is not None and len(days_seen) > max_hold_days:
-                outcome = TIME_EXIT   # the previous bar was the last close of the holding period
-                break
-            days_seen.append(bar_date)
-        exit_date = bar_date
-        if bar["Low"] <= stop:
-            outcome, exit_price = "Stop", min(stop, bar_open) if bar_open is not None else stop
+
+    def result(outcome, price, day):
+        return {"Outcome": outcome, "Exit": round(float(price), 2), "R": round((price - entry) / risk, 2), "Exit Date": day}
+
+    if bars.empty:
+        return result(OPEN_TRADE, entry, None)
+    dates = np.array([ts.date().isoformat() for ts in bars.index])
+    days = [str(day) for day in dict.fromkeys(dates)]
+    exit_price = entry
+    for number, day in enumerate(days):
+        for _, bar in bars[dates == day].iterrows():
+            bar_open = float(bar["Open"]) if "Open" in bar and pd.notna(bar["Open"]) else None
+            if bar["Low"] <= stop:
+                return result("Stop", min(stop, bar_open) if bar_open is not None else stop, day)
+            if bar["High"] >= target:
+                return result("Target", max(target, bar_open) if bar_open is not None else target, day)
+            exit_price = float(bar["Close"])
+        if number == len(days) - 1 and not last_day_complete:
             break
-        if bar["High"] >= target:
-            outcome, exit_price = "Target", max(target, bar_open) if bar_open is not None else target
-            break
-        exit_price = float(bar["Close"])
-    return {
-        "Outcome": outcome, "Exit": round(float(exit_price), 2), "R": round((exit_price - entry) / risk, 2),
-        "Exit Date": exit_date,
-    }
+        if max_hold_days is not None and number >= max_hold_days:
+            return result(TIME_EXIT, exit_price, day)
+        if earnings_date and str(earnings_date) <= next_trading_day(day):
+            return result(EARNINGS_EXIT, exit_price, day)
+        if hold_only_if_up and exit_price <= entry:
+            return result(BELL_EXIT, exit_price, day)
+    return result(OPEN_TRADE, exit_price, days[-1])
