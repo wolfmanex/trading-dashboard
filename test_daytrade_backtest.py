@@ -101,3 +101,25 @@ class BacktestTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HourlyBacktestTests(unittest.TestCase):
+    def hourly(self, day, closes, volume=200_000.0, pad=1.0):
+        index = pd.DatetimeIndex([f"{day} {h}" for h in ["09:30", "10:30", "11:30", "12:30", "13:30", "14:30", "15:30"]]).tz_localize(EASTERN)
+        closes = np.asarray(closes, dtype=float)
+        opens = np.concatenate([[closes[0]], closes[:-1]])
+        # Lows reach further than highs so the close sits above the bar's VWAP.
+        return pd.DataFrame({"Open": opens, "High": np.maximum(opens, closes) + pad / 2, "Low": np.minimum(opens, closes) - pad * 1.5,
+                             "Close": closes, "Volume": volume}, index=index)
+
+    def test_sixty_minute_range_breakout_on_hourly_bars(self):
+        prior = [self.hourly(d, [100] * 7) for d in ["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19"]]
+        today = self.hourly("2026-11-20", [100, 101.5, 103, 105, 106, 106, 106], volume=600_000.0)
+        days = bt.prepare_days(pd.concat(prior + [today]), bar_minutes=60)
+        self.assertEqual(len(days[0]["close"]), 7)
+        trades = bt.simulate_ticker("AAA", days, replace(bt.LIVE_NOW, trigger="OR60", mode="stop"), spy={})
+        self.assertEqual(len(trades), 1)
+        self.assertAlmostEqual(trades[0]["Entry"], 100.5)     # the 9:30-10:30 high (100 + half the pad)
+        self.assertEqual(trades[0]["Outcome"], "Target")
+        # A 30-minute range can't be measured on hourly bars.
+        self.assertEqual(bt.simulate_ticker("AAA", days, replace(bt.LIVE_NOW, trigger="OR30", mode="stop"), spy={}), [])

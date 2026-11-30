@@ -73,38 +73,44 @@ LIVE_NOW = Variant()
 # Per-day arrays
 
 
-def _slot_array(frame: pd.DataFrame, column: str, fill: str) -> np.ndarray:
-    """A 78-slot array of one column of the regular session (NaN where a bar is missing)."""
-    out = np.full(SLOTS, np.nan)
+def slot_count(bar_minutes: int) -> int:
+    return -(-390 // bar_minutes)   # 78 five-minute bars, 7 hourly bars (the last one 30 minutes)
+
+
+def _slot_array(frame: pd.DataFrame, column: str, bar_minutes: int = 5) -> np.ndarray:
+    """One column of the regular session by bar slot (NaN where a bar is missing)."""
+    slots_total = slot_count(bar_minutes)
+    out = np.full(slots_total, np.nan)
     if frame.empty:
         return out
     minutes = np.array([ts.hour * 60 + ts.minute for ts in frame.index])
-    slots = (minutes - OPEN_MINUTE) // 5
-    keep = (slots >= 0) & (slots < SLOTS)
+    slots = (minutes - OPEN_MINUTE) // bar_minutes
+    keep = (slots >= 0) & (slots < slots_total)
     out[slots[keep]] = frame[column].to_numpy(dtype=float)[keep]
     return out
 
 
-def prepare_days(bars: pd.DataFrame) -> list:
+def prepare_days(bars: pd.DataFrame, bar_minutes: int = 5) -> list:
     """Per-day dicts of 78-slot arrays (open, high, low, close, volume, cumulative volume, VWAP) plus the
     pre-market high/low, oldest first."""
     days = []
     for day, parts in split_sessions(bars).items():
         regular = parts["regular"]
-        if len(regular) < SLOTS * 0.8:
+        slots_total = slot_count(bar_minutes)
+        if len(regular) < slots_total * 0.8:
             continue   # half days and gaps in the data
-        o, h, l, c = (_slot_array(regular, col, "") for col in ("Open", "High", "Low", "Close"))
-        v = np.nan_to_num(_slot_array(regular, "Volume", ""))
+        o, h, l, c = (_slot_array(regular, col, bar_minutes) for col in ("Open", "High", "Low", "Close"))
+        v = np.nan_to_num(_slot_array(regular, "Volume", bar_minutes))
         c = pd.Series(c).ffill().to_numpy()
         h = np.where(np.isnan(h), c, h)
         l = np.where(np.isnan(l), c, l)
         o = np.where(np.isnan(o), c, o)
         typical = (h + l + c) / 3
         cum_v = np.cumsum(v)
-        vwap = np.divide(np.cumsum(typical * v), cum_v, out=np.full(SLOTS, np.nan), where=cum_v > 0)
+        vwap = np.divide(np.cumsum(typical * v), cum_v, out=np.full(slots_total, np.nan), where=cum_v > 0)
         pm = parts["premarket"]
         days.append({
-            "date": day.isoformat(), "open": o, "high": h, "low": l, "close": c, "cum_volume": cum_v, "vwap": vwap,
+            "date": day.isoformat(), "bar": bar_minutes, "open": o, "high": h, "low": l, "close": c, "cum_volume": cum_v, "vwap": vwap,
             "pm_high": float(pm["High"].max()) if not pm.empty else None,
             "pm_low": float(pm["Low"].min()) if not pm.empty else None,
             "day_high": float(np.nanmax(h)), "day_low": float(np.nanmin(l)), "day_close": float(c[-1]),
@@ -155,7 +161,7 @@ def _play_out(days: list, start_day: int, start_slot: int, entry: float, stop: f
         if index >= len(days):
             return "Open", price, offset - 1   # ran out of data; marked at the last close
         day = days[index]
-        for slot in range(start_slot if offset == 0 else 0, SLOTS):
+        for slot in range(start_slot if offset == 0 else 0, len(day["close"])):
             bar_open, high, low = day["open"][slot], day["high"][slot], day["low"][slot]
             if low <= stop:
                 return "Stop", min(stop, bar_open), offset
@@ -174,7 +180,13 @@ def _play_out(days: list, start_day: int, start_slot: int, entry: float, stop: f
 def simulate_ticker(ticker: str, days: list, variant: Variant, spy: dict, min_dollar_volume: float = 100e6) -> list:
     """Every trade the variant takes on one stock (at most one per day)."""
     trades = []
-    range_slots = {"OR5": 1, "OR15": 3, "OR30": 6}.get(variant.trigger, 0)
+    if not days:
+        return trades
+    bar = days[0]["bar"]
+    range_minutes = int(variant.trigger[2:]) if variant.trigger.startswith("OR") else 0
+    if range_minutes % bar:
+        return trades   # the range doesn't fit these bars (e.g. OR15 on hourly bars)
+    range_slots = range_minutes // bar
     for index in range(MIN_PRIOR_DAYS, len(days)):
         day, prior = days[index], days[max(0, index - 5):index]
         if np.mean([p["dollar_volume"] for p in prior]) < min_dollar_volume:
@@ -185,7 +197,7 @@ def simulate_ticker(ticker: str, days: list, variant: Variant, spy: dict, min_do
         if day["close"][0] <= 0 or atr / day["close"][0] * 100 < variant.min_atr_pct:
             continue
         baseline = np.mean([p["cum_volume"] for p in prior], axis=0)
-        rvol = np.divide(day["cum_volume"], baseline, out=np.zeros(SLOTS), where=baseline > 0)
+        rvol = np.divide(day["cum_volume"], baseline, out=np.zeros(len(baseline)), where=baseline > 0)
 
         if variant.trigger.startswith("OR"):
             trigger = float(np.max(day["high"][:range_slots]))
@@ -196,8 +208,8 @@ def simulate_ticker(ticker: str, days: list, variant: Variant, spy: dict, min_do
             trigger, structural_low = day["pm_high"], day["pm_low"]
         else:
             trigger, structural_low = prior[-1]["day_high"], None
-        first_slot = max(range_slots, variant.first_entry_minute // 5)
-        last_slot = (LAST_ENTRY_MINUTE - OPEN_MINUTE) // 5
+        first_slot = max(range_slots, -(-variant.first_entry_minute // bar))
+        last_slot = (LAST_ENTRY_MINUTE - OPEN_MINUTE) // bar
         spy_change, spy_above = spy.get(day["date"], (None, None))
 
         for slot in range(first_slot, last_slot):
@@ -205,9 +217,9 @@ def simulate_ticker(ticker: str, days: list, variant: Variant, spy: dict, min_do
             decide = slot if variant.mode in ("poll", "close") else slot - 1
             if decide < 0:
                 continue
-            if variant.mode == "poll" and (slot + 1) % 3 != 0:
+            if variant.mode == "poll" and bar == 5 and (slot + 1) % 3 != 0:
                 continue   # quarter hours: the bars ending at :15, :30, :45 and :00
-            if variant.mode == "poll" and OPEN_MINUTE + (slot + 1) * 5 < OPEN_MINUTE + 30:
+            if variant.mode == "poll" and (slot + 1) * bar < 30:
                 continue   # the live loop starts alerting at 10:00
             close = day["close"][decide]
             if variant.mode == "stop":
@@ -232,14 +244,17 @@ def simulate_ticker(ticker: str, days: list, variant: Variant, spy: dict, min_do
             if risk <= 0:
                 break
             target = entry + variant.target_r * risk if variant.target_r else None
-            if variant.mode == "stop" and day["low"][slot] <= stop:
-                outcome, exit_price, held = "Stop", stop, 0   # stopped in the fill bar (conservative)
+            # The fill bar's low may come before or after the fill. On 5-minute bars count it as stopped
+            # (conservative); on hourly bars only if the bar also closed under the stop.
+            fill_bar_stopped = day["low"][slot] <= stop if bar == 5 else day["close"][slot] <= stop
+            if variant.mode == "stop" and fill_bar_stopped:
+                outcome, exit_price, held = "Stop", stop, 0
             else:
                 outcome, exit_price, held = _play_out(days, index, slot + 1, entry, stop, target, variant.exit)
             r = (exit_price - entry) / risk - COST_PCT * entry / risk
             trades.append({
                 "Variant": variant.name, "Ticker": ticker, "Date": day["date"],
-                "Time": f"{(OPEN_MINUTE + (slot + 1) * 5) // 60:02d}:{(OPEN_MINUTE + (slot + 1) * 5) % 60:02d}",
+                "Time": f"{(OPEN_MINUTE + (slot + 1) * bar) // 60:02d}:{(OPEN_MINUTE + (slot + 1) * bar) % 60:02d}",
                 "Entry": round(entry, 2), "Stop": round(stop, 2), "Risk %": round(risk / entry * 100, 2),
                 "Outcome": outcome, "Days": held, "R": round(r, 3),
             })
@@ -254,6 +269,10 @@ def summarize(trades: pd.DataFrame, dates: list) -> dict:
     half = dates[len(dates) // 2] if dates else None
     first, second = r[trades["Date"] < half], r[trades["Date"] >= half]
     capped = trades.sort_values(["Date", "Time"]).groupby("Date").head(6)["R"]
+    quarters = np.array_split(np.array(dates), 4) if len(dates) >= 4 else []
+    by_quarter = " / ".join(
+        f"{r[(trades['Date'] >= q[0]) & (trades['Date'] <= q[-1])].mean():+.2f}" for q in quarters if len(q)
+    )
     wins, losses = r[r > 0].sum(), -r[r < 0].sum()
     equity = r.groupby(trades["Date"]).sum().sort_index().cumsum()
     return {
@@ -267,14 +286,20 @@ def summarize(trades: pd.DataFrame, dates: list) -> dict:
         "1st Half R": round(float(first.mean()), 3) if len(first) else None,
         "2nd Half R": round(float(second.mean()), 3) if len(second) else None,
         "First 6/Day R": round(float(capped.mean()), 3),
+        "R by Quarter": by_quarter,
         "Max DD R": round(float((equity - equity.cummax()).min()), 1),
         "Target %": round(float((trades["Outcome"] == "Target").mean() * 100), 1),
         "Stop %": round(float((trades["Outcome"] == "Stop").mean() * 100), 1),
     }
 
 
-def entry_variants() -> list:
+def entry_variants(bar_minutes: int = 5) -> list:
     """Stage 1: every trigger with every entry mode, the rest as live."""
+    if bar_minutes == 60:
+        # Hourly bars: no pre-market and no sub-hour ranges; entries from the open, 10:30 or 11:30.
+        return [replace(LIVE_NOW, trigger=t, mode=m, first_entry_minute=f)
+                for t, m, f in itertools.product(["OR60", "PDH"], ["stop", "close"], [0, 60, 120])
+                if not (t == "OR60" and f == 60)]
     return [replace(LIVE_NOW, trigger=t, mode=m) for t, m in itertools.product(["OR5", "OR15", "OR30", "PMH", "PDH"], ["poll", "close", "stop"])]
 
 
@@ -293,7 +318,7 @@ def refinement_variants(base: Variant) -> list:
         out.append(replace(base, max_ext_pct=value))
     for value in ("atr0.5", "atr1"):
         out.append(replace(base, stop=value))
-    out.append(replace(base, first_entry_minute=60))
+    out.append(replace(base, first_entry_minute=max(base.first_entry_minute + 60, 60)))
     return out
 
 
@@ -315,14 +340,20 @@ def run(day_sets: dict, spy: dict, variants: list) -> tuple:
 # Data and report
 
 
-def download(tickers: list, chunk: int = 40) -> dict:
+def download(tickers: list, bar_minutes: int = 5, chunk: int = 40) -> dict:
+    """5-minute bars with pre-market for the last 60 days, or hourly regular-session bars for ~2 years."""
     import yfinance as yf
     from smallcap_screener import _ticker_frame
     frames = {}
     for start in range(0, len(tickers), chunk):
         part = tickers[start:start + chunk]
-        batch = yf.download(tickers=part, period="60d", interval="5m", prepost=True, group_by="ticker",
-                            auto_adjust=False, progress=False, threads=True)
+        if bar_minutes == 60:
+            first = (pd.Timestamp.today() - pd.Timedelta(days=725)).strftime("%Y-%m-%d")
+            batch = yf.download(tickers=part, start=first, interval="60m", prepost=False, group_by="ticker",
+                                auto_adjust=False, progress=False, threads=True)
+        else:
+            batch = yf.download(tickers=part, period="60d", interval="5m", prepost=True, group_by="ticker",
+                                auto_adjust=False, progress=False, threads=True)
         for ticker in part:
             frame = _ticker_frame(batch, ticker)
             if not frame.empty:
@@ -332,7 +363,7 @@ def download(tickers: list, chunk: int = 40) -> dict:
 
 def report(stage1: pd.DataFrame, stage2: pd.DataFrame, baselines: pd.DataFrame, info: dict) -> str:
     columns = ["Variant", "Trades", "Per Day", "Win %", "Avg R", "Total R", "Profit Factor", "t", "1st Half R",
-               "2nd Half R", "First 6/Day R", "Max DD R", "Target %", "Stop %"]
+               "2nd Half R", "R by Quarter", "First 6/Day R", "Max DD R", "Target %", "Stop %"]
 
     def table(frame):
         frame = frame[[c for c in columns if c in frame]].copy()
@@ -343,10 +374,11 @@ def report(stage1: pd.DataFrame, stage2: pd.DataFrame, baselines: pd.DataFrame, 
 
     lines = [
         "# Large-cap day-trade backtest", "",
-        f"{info['tickers']} stocks, {info['days']} trading days ({info['first']} to {info['last']}), universe from "
+        f"{info.get('bars', 5)}-minute bars. {info['tickers']} stocks, {info['days']} trading days ({info['first']} to {info['last']}), universe from "
         f"{info['source']}. R after a 0.05% round-trip cost. 't' is mean R / standard error: below about 2 the "
         "result could be luck. A rule worth trusting is positive in both halves of the period.", "",
-        "## Live rules (before and since 27 Nov)", "", table(baselines), "",
+        "## Live rules (before and since 27 Nov)" if info.get("bars", 5) == 5 else
+        "## Closest to the live rules (30-minute range isn't available on hourly bars: 60-minute range, hourly close)", "", table(baselines), "",
         "## Stage 1: entry timing (other rules as live)", "", table(stage1.sort_values("Avg R", ascending=False)), "",
         "## Stage 2: one change at a time from the best entries", "", table(stage2.sort_values("Avg R", ascending=False)), "",
     ]
@@ -357,28 +389,31 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", default="backtest-results")
     parser.add_argument("--limit", type=int, default=150)
+    parser.add_argument("--bars", type=int, choices=[5, 60], default=5, help="5-minute (60 days) or hourly (2 years)")
     args = parser.parse_args(argv)
     from largecap_scanner import BENCHMARK, load_universe
 
     source, universe, _ = load_universe()
     tickers = sorted(universe)[: args.limit]
-    frames = download(tickers + [BENCHMARK])
-    spy_days = prepare_days(frames.pop(BENCHMARK, pd.DataFrame()))
+    frames = download(tickers + [BENCHMARK], args.bars)
+    spy_days = prepare_days(frames.pop(BENCHMARK, pd.DataFrame()), args.bars)
     spy = spy_context(spy_days)
-    day_sets = {ticker: prepare_days(frame) for ticker, frame in frames.items()}
+    day_sets = {ticker: prepare_days(frame, args.bars) for ticker, frame in frames.items()}
     day_sets = {ticker: days for ticker, days in day_sets.items() if len(days) > MIN_PRIOR_DAYS}
     dates = sorted({d["date"] for days in day_sets.values() for d in days})
     print(f"{len(day_sets)} stocks with data, {len(dates)} days")
 
-    baselines, base_trades = run(day_sets, spy, [LIVE_OLD, LIVE_NOW])
-    stage1, trades1 = run(day_sets, spy, entry_variants())
+    live = [LIVE_OLD, LIVE_NOW] if args.bars == 5 else [replace(LIVE_NOW, trigger="OR60", mode="close"),
+                                                         replace(LIVE_NOW, trigger="OR60", mode="close", exit="flat")]
+    baselines, base_trades = run(day_sets, spy, live)
+    stage1, trades1 = run(day_sets, spy, entry_variants(args.bars))
     ranked = stage1[stage1["Trades"] >= 100].sort_values("Avg R", ascending=False)
     best = [Variant(**{k[1:]: row[k] for k in row.index if k.startswith("_")}) for _, row in ranked.head(3).iterrows()]
     stage2, trades2 = run(day_sets, spy, [v for base in best for v in refinement_variants(base)])
 
     os.makedirs(args.out, exist_ok=True)
     info = {"tickers": len(day_sets), "days": len(dates), "first": dates[0] if dates else "", "last": dates[-1] if dates else "",
-            "source": source}
+            "source": source, "bars": args.bars}
     with open(os.path.join(args.out, "daytrade_backtest.md"), "w", encoding="utf-8") as handle:
         handle.write(report(stage1, stage2, baselines, info))
     pd.concat([baselines, stage1, stage2]).to_csv(os.path.join(args.out, "variants.csv"), index=False)

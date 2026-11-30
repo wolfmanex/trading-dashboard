@@ -1,10 +1,14 @@
 name: Day-trade backtest
 
 # Replays the large-cap day-trade rule variants over the last ~60 days of 5-minute bars
-# (daytrade_backtest.py). Yahoo answers GitHub's runners; results are in the job summary and the
+# (daytrade_backtest.py), on 5-minute bars (60 days) or hourly bars (2 years). Yahoo answers GitHub's runners; results are in the job summary and the
 # "daytrade-backtest" artifact. Runs on demand, and on a push that changes the backtester.
 on:
   workflow_dispatch:
+    inputs:
+      bars:
+        description: "5 = 5-minute bars, last 60 days; 60 = hourly bars, last 2 years"
+        default: "60"
   push:
     paths:
       - daytrade_backtest.py
@@ -25,7 +29,7 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt tabulate
       - name: Run the backtest
-        run: python daytrade_backtest.py --out backtest-results
+        run: python daytrade_backtest.py --bars "${{ inputs.bars || '60' }}" --out backtest-results
       - uses: actions/upload-artifact@v4
         if: always()
         with:
