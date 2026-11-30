@@ -3,9 +3,14 @@ name: Swing backtest
 # Downloads ~3 years of daily bars for a wide small-cap universe (swing_data.py) and replays the
 # small-cap breakout scanner's rules and variants over them (swing_backtest.py). Yahoo and Nasdaq
 # answer GitHub's runners. The report is in the job summary; the data is also printed into the log
-# so it can be rebuilt with `python swing_data.py decode LOG OUT`. Runs on demand.
+# so it can be rebuilt with `python swing_data.py decode LOG OUT`. Runs on demand, and on a push that changes the backtest.
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - swing_data.py
+      - swing_backtest.py
+      - .github/workflows/swing-backtest.yml
 
 permissions:
   contents: read

@@ -73,7 +73,7 @@ def encode(frames: dict, caps: dict) -> bytes:
     # Deltas along time compress far better than raw prices; zeros mark missing bars.
     deltas = np.diff(prices, axis=1, prepend=0).astype(np.int32)
     buffer = io.BytesIO()
-    np.savez(buffer, tickers=np.array(tickers), dates=index.strftime("%Y-%m-%d").to_numpy(),
+    np.savez(buffer, tickers=np.array(tickers, dtype="U12"), dates=np.array(index.strftime("%Y-%m-%d"), dtype="U10"),
              caps=np.array([caps.get(ticker) or 0 for ticker in tickers], dtype=np.float64),
              deltas=deltas, volume=volume.astype(np.int32))
     return lzma.compress(buffer.getvalue(), preset=9)
