@@ -66,7 +66,9 @@ class Variant:
 
 
 LIVE_OLD = Variant(trigger="OR30", mode="poll", min_rvol=1.5, min_atr_pct=0, max_ext_pct=1.5, spy_filter=False, exit="flat")
-LIVE_NOW = Variant()
+LIVE_27NOV = Variant()
+# Live since 30 Nov 2026: prior-day-high breakouts in 2.5%+ ATR stocks, no entries before 10:30.
+LIVE_NOW = Variant(trigger="PDH", mode="poll", min_atr_pct=2.5, first_entry_minute=60)
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -297,10 +299,10 @@ def entry_variants(bar_minutes: int = 5) -> list:
     """Stage 1: every trigger with every entry mode, the rest as live."""
     if bar_minutes == 60:
         # Hourly bars: no pre-market and no sub-hour ranges; entries from the open, 10:30 or 11:30.
-        return [replace(LIVE_NOW, trigger=t, mode=m, first_entry_minute=f)
+        return [replace(LIVE_27NOV, trigger=t, mode=m, first_entry_minute=f)
                 for t, m, f in itertools.product(["OR60", "PDH"], ["stop", "close"], [0, 60, 120])
                 if not (t == "OR60" and f == 60)]
-    return [replace(LIVE_NOW, trigger=t, mode=m) for t, m in itertools.product(["OR5", "OR15", "OR30", "PMH", "PDH"], ["poll", "close", "stop"])]
+    return [replace(LIVE_27NOV, trigger=t, mode=m) for t, m in itertools.product(["OR5", "OR15", "OR30", "PMH", "PDH"], ["poll", "close", "stop"])]
 
 
 def refinement_variants(base: Variant) -> list:
@@ -377,8 +379,8 @@ def report(stage1: pd.DataFrame, stage2: pd.DataFrame, baselines: pd.DataFrame, 
         f"{info.get('bars', 5)}-minute bars. {info['tickers']} stocks, {info['days']} trading days ({info['first']} to {info['last']}), universe from "
         f"{info['source']}. R after a 0.05% round-trip cost. 't' is mean R / standard error: below about 2 the "
         "result could be luck. A rule worth trusting is positive in both halves of the period.", "",
-        "## Live rules (before and since 27 Nov)" if info.get("bars", 5) == 5 else
-        "## Closest to the live rules (30-minute range isn't available on hourly bars: 60-minute range, hourly close)", "", table(baselines), "",
+        "## Live rules (to 26 Nov, 27-29 Nov, since 30 Nov)" if info.get("bars", 5) == 5 else
+        "## Closest to the live rules (27-29 Nov as a 60-minute range on hourly bars, and since 30 Nov)", "", table(baselines), "",
         "## Stage 1: entry timing (other rules as live)", "", table(stage1.sort_values("Avg R", ascending=False)), "",
         "## Stage 2: one change at a time from the best entries", "", table(stage2.sort_values("Avg R", ascending=False)), "",
     ]
@@ -403,8 +405,8 @@ def main(argv=None) -> int:
     dates = sorted({d["date"] for days in day_sets.values() for d in days})
     print(f"{len(day_sets)} stocks with data, {len(dates)} days")
 
-    live = [LIVE_OLD, LIVE_NOW] if args.bars == 5 else [replace(LIVE_NOW, trigger="OR60", mode="close"),
-                                                         replace(LIVE_NOW, trigger="OR60", mode="close", exit="flat")]
+    live = [LIVE_OLD, LIVE_27NOV, LIVE_NOW] if args.bars == 5 else [
+        replace(LIVE_27NOV, trigger="OR60", mode="close"), replace(LIVE_NOW, mode="close")]
     baselines, base_trades = run(day_sets, spy, live)
     stage1, trades1 = run(day_sets, spy, entry_variants(args.bars))
     ranked = stage1[stage1["Trades"] >= 100].sort_values("Avg R", ascending=False)

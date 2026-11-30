@@ -53,8 +53,8 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(afternoon.loc[0, "History Adj"], MAX_ADJUSTMENT)
         self.assertIn("time of day 10:00-10:59", morning.loc[0, "History Note"])
         # The adjusted score is what has to clear the alert threshold.
-        self.assertEqual(pick_alerts(morning, already=set()), [])
-        self.assertEqual([pick["Ticker"] for pick in pick_alerts(afternoon, already=set())], ["AAA", "BBB"])
+        self.assertEqual(pick_alerts(morning, already=set(), min_score=60), [])
+        self.assertEqual([pick["Ticker"] for pick in pick_alerts(afternoon, already=set(), min_score=60)], ["AAA", "BBB"])
 
     def test_small_buckets_barely_move(self):
         closed = pd.concat([history(0.0, 0.0, per_bucket=30), history(-1.0, 0.0, per_bucket=1).head(1)])

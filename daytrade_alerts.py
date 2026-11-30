@@ -33,15 +33,16 @@ from smallcap_screener import _ticker_frame
 
 
 EASTERN = ZoneInfo("America/New_York")
-FIRST_ALERT = time(10, 0)   # once the 30-minute opening range is in
+FIRST_ALERT = time(10, 30)  # earlier prior-day-high breakouts did worse in the backtest (opening chop)
 LAST_ALERT = time(15, 30)   # too little session left to work a trade after this
 TOP_N = 5
-MIN_SCORE = 60.0
+# The day score only ranks the setups: the backtest that chose the rules had no score threshold.
+MIN_SCORE = 0.0
 MAX_ALERTS_PER_DAY = 6       # 2-25 Nov 2026 sent up to 42 a day; the later ones didn't add anything
-# Market filter: no new longs when SPY is down this much on the day, and a higher bar while it trades
-# under its VWAP (20 Nov 2026, a weak market day, cost three quarters of the month's losses).
+# Market filter: no new longs when SPY is down this much on the day or trades under its VWAP
+# (20 Nov 2026, a weak market day, cost three quarters of the month's losses; removing the filter
+# also hurt in the backtests).
 SPY_BLOCK_CHANGE = -0.5
-SPY_UNDER_VWAP_EXTRA_SCORE = 10.0
 MAX_OPEN_LISTED = 12   # carried-over open trades named in the recap; the rest are counted
 DAYTRADE_COLUMNS = [
     "Date", "Time", "Ticker", "Price", "Trigger", "Stop", "Target", "RVOL", "Day Score",
@@ -150,7 +151,7 @@ def market_gate(spy_change, spy_vwap_gap) -> tuple:
     if isinstance(spy_change, (int, float)) and spy_change <= SPY_BLOCK_CHANGE:
         return None, f"SPY {spy_change:+.2f}% on the day, no new long alerts"
     if isinstance(spy_vwap_gap, (int, float)) and spy_vwap_gap < 0:
-        return MIN_SCORE + SPY_UNDER_VWAP_EXTRA_SCORE, f"SPY under its VWAP, alerts need {MIN_SCORE + SPY_UNDER_VWAP_EXTRA_SCORE:.0f}+"
+        return None, "SPY under its VWAP, no new long alerts"
     return MIN_SCORE, ""
 
 
