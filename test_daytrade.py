@@ -26,12 +26,12 @@ def day_bars(day: str, start: str, end: str, price: float, volume: float, high_p
     }, index=index)
 
 
-def history(today_regular=None, today_premarket=None, prior_price=100.0, prior_volume=10_000.0):
+def history(today_regular=None, today_premarket=None, prior_price=100.0, prior_volume=10_000.0, prior_pad=1.0):
     """Two prior days (100 +/- 1, so the prior high is 101 and the daily range 2%), then today's bars."""
     frames = []
     for day in ("2026-10-28", "2026-10-29"):
         frames.append(day_bars(day, "04:00", "09:30", prior_price, prior_volume / 10))
-        frames.append(day_bars(day, "09:30", "16:00", prior_price, prior_volume, high_pad=1.0, low_pad=1.0))
+        frames.append(day_bars(day, "09:30", "16:00", prior_price, prior_volume, high_pad=prior_pad, low_pad=prior_pad))
     if today_premarket is not None:
         frames.append(today_premarket)
     if today_regular is not None:
@@ -39,14 +39,14 @@ def history(today_regular=None, today_premarket=None, prior_price=100.0, prior_v
     return pd.concat(frames)
 
 
-def breakout_day():
+def breakout_day(prior_pad=1.0):
     """Opening range (9:30-10:00) 101-102, then a push to 102.3 on heavy volume, above VWAP."""
     opening = day_bars("2026-10-30", "09:30", "10:00", 101.5, 40_000, high_pad=0.5, low_pad=0.5)
     push = day_bars("2026-10-30", "10:00", "10:30", 102.1, 30_000, high_pad=0.2, low_pad=0.1)
     push.iloc[-1, push.columns.get_loc("Close")] = 102.3
     push.iloc[-1, push.columns.get_loc("High")] = 102.4
     premarket = day_bars("2026-10-30", "08:00", "09:30", 101.0, 3_000, high_pad=0.3, low_pad=0.3)
-    return history(pd.concat([opening, push]), premarket)
+    return history(pd.concat([opening, push]), premarket, prior_pad=prior_pad)
 
 
 def make_setup(**overrides):
@@ -62,6 +62,19 @@ def make_setup(**overrides):
 
 
 class DayTradeSetupTests(unittest.TestCase):
+    """The opening-range rules (trigger_mode "opening_range"); the live prior-day-high rule is below."""
+
+    @staticmethod
+    def analyze(bars, *args, **kwargs):
+        return analyze_daytrade_setup(bars, *args, **{"trigger_mode": "opening_range", **kwargs})
+
+    def test_live_trigger_is_the_prior_day_high(self):
+        setup = analyze_daytrade_setup(breakout_day(prior_pad=1.4))
+        self.assertEqual(setup["trigger_level"], "Prior high")
+        self.assertAlmostEqual(setup["trigger"], 101.4)
+        self.assertEqual(setup["status"], BREAKING_OUT)
+        self.assertAlmostEqual(setup["atr_pct"], 2.8 / 102.3)
+
     def test_sessions_split_premarket_and_regular_in_new_york_time(self):
         bars = breakout_day().tz_convert("UTC")
         sessions = split_sessions(bars)
@@ -70,7 +83,7 @@ class DayTradeSetupTests(unittest.TestCase):
         self.assertEqual(today["regular"].index[0].strftime("%H:%M"), "09:30")
 
     def test_opening_range_breakout_levels(self):
-        setup = analyze_daytrade_setup(breakout_day(), benchmark_change=0.5)
+        setup = self.analyze(breakout_day(), benchmark_change=0.5)
 
         self.assertEqual(setup["phase"], PHASE_SESSION)
         self.assertEqual(setup["trigger_level"], "OR high")
@@ -93,21 +106,21 @@ class DayTradeSetupTests(unittest.TestCase):
 
     def test_opening_range_length_is_configurable(self):
         bars = breakout_day()
-        self.assertAlmostEqual(analyze_daytrade_setup(bars)["trigger"], 102.0)   # 30-minute default
+        self.assertAlmostEqual(self.analyze(bars)["trigger"], 102.0)   # 30-minute default
         # Before 10:00 a 30-minute range isn't complete; a 15-minute one is.
         early = bars[bars.index < pd.Timestamp("2026-10-30 09:50", tz=EASTERN)]
-        self.assertEqual(analyze_daytrade_setup(early)["trigger_level"], "PM high")
-        self.assertEqual(analyze_daytrade_setup(early, opening_range_minutes=15)["trigger_level"], "OR high")
+        self.assertEqual(self.analyze(early)["trigger_level"], "PM high")
+        self.assertEqual(self.analyze(early, opening_range_minutes=15)["trigger_level"], "OR high")
 
     def test_relative_volume_compares_the_same_stretch_of_prior_sessions(self):
-        setup = analyze_daytrade_setup(breakout_day())
+        setup = self.analyze(breakout_day())
         # Today: 6 bars x 40k + 6 bars x 30k = 420k by 10:25; prior days: 12 bars x 10k = 120k.
         self.assertAlmostEqual(setup["rvol"], 420_000 / 120_000, places=3)
         self.assertAlmostEqual(setup["avg_dollar_volume"], 100.0 * 10_000 * 78)
 
     def test_premarket_uses_premarket_high_as_trigger(self):
         premarket = day_bars("2026-10-30", "07:00", "09:00", 101.0, 5_000, high_pad=0.3, low_pad=0.3)
-        setup = analyze_daytrade_setup(history(today_premarket=premarket))
+        setup = self.analyze(history(today_premarket=premarket))
 
         self.assertEqual(setup["phase"], PHASE_PREMARKET)
         self.assertEqual(setup["trigger_level"], "PM high")
@@ -119,20 +132,21 @@ class DayTradeSetupTests(unittest.TestCase):
     def test_stop_is_capped_at_one_daily_range(self):
         opening = day_bars("2026-10-30", "09:30", "10:00", 100.0, 40_000, high_pad=5.0, low_pad=5.0)
         later = day_bars("2026-10-30", "10:00", "10:15", 104.8, 40_000, high_pad=0.1, low_pad=0.1)
-        setup = analyze_daytrade_setup(history(pd.concat([opening, later])))
+        setup = self.analyze(history(pd.concat([opening, later])))
         # Entry is the 105 trigger (not through it yet); the opening-range low is 10 under it, the
         # daily range is 2, so the stop is a full range under the entry.
         self.assertAlmostEqual(setup["stop"], 105.0 - 2.0)
 
     def test_quiet_stocks_do_not_qualify(self):
         self.assertFalse(qualifies_daytrade(make_setup(atr_pct=0.01), 1.5, 100e6))
-        self.assertTrue(qualifies_daytrade(make_setup(atr_pct=0.02), 1.5, 100e6))
+        self.assertFalse(qualifies_daytrade(make_setup(atr_pct=0.02), 1.5, 100e6))
+        self.assertTrue(qualifies_daytrade(make_setup(atr_pct=0.03), 1.5, 100e6))
 
     def test_needs_a_prior_session(self):
         today = day_bars("2026-10-30", "09:30", "10:30", 100.0, 10_000)
-        self.assertIsNone(analyze_daytrade_setup(today))
-        self.assertIsNone(analyze_daytrade_setup(pd.DataFrame()))
-        self.assertIsNone(analyze_daytrade_setup(None))
+        self.assertIsNone(self.analyze(today))
+        self.assertIsNone(self.analyze(pd.DataFrame()))
+        self.assertIsNone(self.analyze(None))
 
     def test_day_change_for_benchmark(self):
         self.assertAlmostEqual(day_change_pct(breakout_day()), 2.3)
@@ -238,7 +252,7 @@ class LargeCapUniverseTests(unittest.TestCase):
         self.assertEqual(screen.call_args.args, ("most_actives",))
 
     def test_scan_uses_fallback_list_and_spy(self):
-        frames = {ticker: breakout_day() for ticker in ["AAPL", "SPY"]}
+        frames = {ticker: breakout_day(prior_pad=1.4) for ticker in ["AAPL", "SPY"]}
         batch = pd.concat(frames, axis=1)
         with mock.patch("yfinance.screen", side_effect=Exception("401")), \
                 mock.patch("requests.get", side_effect=Exception("403")), \
@@ -271,8 +285,8 @@ class DayTradeAlertTests(unittest.TestCase):
         return ranked
 
     def test_alert_window(self):
-        self.assertFalse(daytrade_alerts.in_alert_window(datetime(2026, 10, 30, 9, 45, tzinfo=EASTERN)))  # range not in yet
-        self.assertTrue(daytrade_alerts.in_alert_window(datetime(2026, 10, 30, 10, 0, tzinfo=EASTERN)))
+        self.assertFalse(daytrade_alerts.in_alert_window(datetime(2026, 10, 30, 10, 15, tzinfo=EASTERN)))  # opening chop
+        self.assertTrue(daytrade_alerts.in_alert_window(datetime(2026, 10, 30, 10, 30, tzinfo=EASTERN)))
         self.assertFalse(daytrade_alerts.in_alert_window(datetime(2026, 10, 30, 15, 30, tzinfo=EASTERN)))
         self.assertFalse(daytrade_alerts.in_alert_window(datetime(2026, 10, 31, 11, 0, tzinfo=EASTERN)))  # Saturday
 
@@ -434,7 +448,7 @@ class DayTradeRuleTests(unittest.TestCase):
     def test_market_gate(self):
         self.assertEqual(daytrade_alerts.market_gate(0.2, 0.1), (daytrade_alerts.MIN_SCORE, ""))
         self.assertIsNone(daytrade_alerts.market_gate(-0.6, 0.1)[0])
-        self.assertEqual(daytrade_alerts.market_gate(0.0, -0.2)[0], daytrade_alerts.MIN_SCORE + 10)
+        self.assertIsNone(daytrade_alerts.market_gate(0.0, -0.2)[0])   # SPY under its VWAP
         self.assertEqual(daytrade_alerts.market_gate(None, None)[0], daytrade_alerts.MIN_SCORE)
 
     def scan(self, spy_change=0.4, vwap_gap=0.2):

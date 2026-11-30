@@ -49,7 +49,7 @@ class BacktestTests(unittest.TestCase):
         return bt.simulate_ticker("AAA", days, variant, spy={})
 
     def test_close_entry_rides_to_target(self):
-        trades = self.run_variant(replace(bt.LIVE_NOW, mode="close"), [breakout("2026-11-20", np.linspace(101.8, 106, 20))])
+        trades = self.run_variant(replace(bt.LIVE_27NOV, mode="close"), [breakout("2026-11-20", np.linspace(101.8, 106, 20))])
         self.assertEqual(len(trades), 1)
         trade = trades[0]
         self.assertEqual(trade["Time"], "10:05")          # the first bar after the range closed through it
@@ -58,26 +58,26 @@ class BacktestTests(unittest.TestCase):
         self.assertAlmostEqual(trade["R"], 2.0 - bt.COST_PCT * 101.3 / (101.3 - trade["Stop"]), places=2)
 
     def test_poll_waits_for_the_quarter_hour(self):
-        trades = self.run_variant(replace(bt.LIVE_NOW, mode="poll"), [breakout("2026-11-20", np.linspace(101.8, 106, 20))])
+        trades = self.run_variant(replace(bt.LIVE_27NOV, mode="poll"), [breakout("2026-11-20", np.linspace(101.8, 106, 20))])
         self.assertEqual(trades[0]["Time"], "10:15")
         self.assertGreater(trades[0]["Entry"], 101.3)
 
     def test_stop_order_fills_at_the_trigger(self):
-        trades = self.run_variant(replace(bt.LIVE_NOW, mode="stop"), [breakout("2026-11-20", np.linspace(101.8, 106, 20))])
+        trades = self.run_variant(replace(bt.LIVE_27NOV, mode="stop"), [breakout("2026-11-20", np.linspace(101.8, 106, 20))])
         # The range high is 100.5 + 0.3 pad = 100.8; the 10:00 bar opens at 100.4 and trades through it.
         self.assertAlmostEqual(trades[0]["Entry"], 100.8)
         self.assertEqual(trades[0]["Time"], "10:05")
 
     def test_losing_trade_is_out_at_the_bell_and_flat_rule_too(self):
         fade = [101.4] * 10 + [101.0] * 10
-        hold = self.run_variant(replace(bt.LIVE_NOW, mode="close"), [breakout("2026-11-20", fade), quiet("2026-11-23", 90)])
+        hold = self.run_variant(replace(bt.LIVE_27NOV, mode="close"), [breakout("2026-11-20", fade), quiet("2026-11-23", 90)])
         self.assertEqual(hold[0]["Outcome"], "Bell")
         self.assertEqual(hold[0]["Days"], 0)
 
     def test_winner_is_carried_and_a_gap_fills_at_the_open(self):
         drift = [101.5] * 20
         gap_day = session("2026-11-23", [96.0] * bt.SLOTS)
-        trades = self.run_variant(replace(bt.LIVE_NOW, mode="close"), [breakout("2026-11-20", drift), gap_day])
+        trades = self.run_variant(replace(bt.LIVE_27NOV, mode="close"), [breakout("2026-11-20", drift), gap_day])
         self.assertEqual(trades[0]["Outcome"], "Stop")
         self.assertEqual(trades[0]["Days"], 1)
         self.assertLess(trades[0]["R"], -1.5)      # filled at the 96 open, well under the stop
@@ -85,13 +85,13 @@ class BacktestTests(unittest.TestCase):
     def test_filters_block_quiet_or_extended_setups(self):
         no_volume = breakout("2026-11-20", np.linspace(101.8, 106, 20))
         no_volume["Volume"] = 5_000.0
-        self.assertEqual(self.run_variant(replace(bt.LIVE_NOW, mode="close"), [no_volume]), [])
-        self.assertEqual(self.run_variant(replace(bt.LIVE_NOW, mode="close", max_ext_pct=0.25),
+        self.assertEqual(self.run_variant(replace(bt.LIVE_27NOV, mode="close"), [no_volume]), [])
+        self.assertEqual(self.run_variant(replace(bt.LIVE_27NOV, mode="close", max_ext_pct=0.25),
                                           [breakout("2026-11-20", np.linspace(101.8, 106, 20))]), [])
 
     def test_run_summarizes_each_variant(self):
         days = {"AAA": stock([quiet(d) for d in self.prior] + [breakout("2026-11-20", np.linspace(101.8, 106, 20))])}
-        variants = [replace(bt.LIVE_NOW, mode="close"), replace(bt.LIVE_NOW, trigger="OR5", min_rvol=50)]
+        variants = [replace(bt.LIVE_27NOV, mode="close"), replace(bt.LIVE_27NOV, trigger="OR5", min_rvol=50)]
         summary, trades = bt.run(days, {}, variants)
         self.assertEqual(list(summary["Trades"]), [1, 0])
         self.assertEqual(len(trades), 1)
@@ -117,9 +117,9 @@ class HourlyBacktestTests(unittest.TestCase):
         today = self.hourly("2026-11-20", [100, 101.5, 103, 105, 106, 106, 106], volume=600_000.0)
         days = bt.prepare_days(pd.concat(prior + [today]), bar_minutes=60)
         self.assertEqual(len(days[0]["close"]), 7)
-        trades = bt.simulate_ticker("AAA", days, replace(bt.LIVE_NOW, trigger="OR60", mode="stop"), spy={})
+        trades = bt.simulate_ticker("AAA", days, replace(bt.LIVE_27NOV, trigger="OR60", mode="stop"), spy={})
         self.assertEqual(len(trades), 1)
         self.assertAlmostEqual(trades[0]["Entry"], 100.5)     # the 9:30-10:30 high (100 + half the pad)
         self.assertEqual(trades[0]["Outcome"], "Target")
         # A 30-minute range can't be measured on hourly bars.
-        self.assertEqual(bt.simulate_ticker("AAA", days, replace(bt.LIVE_NOW, trigger="OR30", mode="stop"), spy={}), [])
+        self.assertEqual(bt.simulate_ticker("AAA", days, replace(bt.LIVE_27NOV, trigger="OR30", mode="stop"), spy={}), [])

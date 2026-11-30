@@ -1,7 +1,10 @@
 """Intraday breakout setups for liquid large caps, measured from 5-minute bars (pre-market included).
 
-The trigger is the opening-range high once the first 30 minutes have traded, and the pre-market high
-(or, without pre-market trading, the prior day's high) before that. A setup is listed when the price
+The trigger is the prior day's high (TRIGGER_MODE "prior_high", live since 30 Nov 2026: in a two-year
+backtest of hourly bars, daytrade_backtest.py, opening-range breakouts made about 0R a trade while
+prior-day-high breakouts in stocks with a 2.5%+ daily range, entered after 10:30, made the most).
+With "opening_range" it is the opening-range high once the first 30 minutes have traded, and the
+pre-market high (or, without pre-market trading, the prior day's high) before that. A setup is listed when the price
 sits just under the trigger or has broken it by no more than MAX_EXTENSION, on at least MIN_RVOL times
 the normal volume for this point in the day and, during the session, above VWAP.
 
@@ -32,7 +35,8 @@ MAX_BELOW_TRIGGER = 0.02        # list setups up to 2% under the trigger
 # so this stays moderate; the feedback loop's "Through trigger" buckets keep watching it.
 MAX_EXTENSION = 0.01
 MIN_RVOL = 2.0                  # under 2x lost the most in the same review
-MIN_ATR_PCT = 0.015             # defensive names with smaller daily ranges almost never reached target
+MIN_ATR_PCT = 0.025             # quieter stocks rarely carried a prior-day-high breakout to target (2-year backtest)
+TRIGGER_MODE = "prior_high"     # or "opening_range"
 MIN_STOP_ATR = 0.5              # a stop never sits closer than half a day's average range under the entry
 MAX_STOP_ATR = 1.0              # nor further than a full day's range
 MIN_RISK_PCT = 0.005            # and in any case 0.5%-3% under the entry
@@ -147,6 +151,7 @@ def day_change_pct(bars: pd.DataFrame) -> float | None:
 
 def analyze_daytrade_setup(
     bars: pd.DataFrame, benchmark_change: float | None = None, opening_range_minutes: int = OPENING_RANGE_MINUTES,
+    trigger_mode: str = TRIGGER_MODE,
 ) -> dict | None:
     """Measure today's 5-minute bars (with pre-market) against the opening range, VWAP and prior day.
 
@@ -189,7 +194,9 @@ def analyze_daytrade_setup(
     or_low = float(opening["Low"].min()) if phase == PHASE_SESSION else None
     vwap = session_vwap(regular)
 
-    if phase == PHASE_SESSION:
+    if trigger_mode == "prior_high":
+        trigger, trigger_level, stop_candidates = prior_high, "Prior high", [vwap]
+    elif phase == PHASE_SESSION:
         trigger, trigger_level, stop_candidates = or_high, "OR high", [or_low, vwap]
     elif pm_high is not None:
         trigger, trigger_level, stop_candidates = pm_high, "PM high", [pm_low, vwap]

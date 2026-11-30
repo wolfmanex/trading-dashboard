@@ -42,11 +42,11 @@ from track_record_export import build_track_record_workbook
 from breakout_engine import MIN_ATR_PCT, MIN_STOP_PCT
 from daytrade_engine import (
     MAX_BELOW_TRIGGER, MAX_EXTENSION, MAX_HOLD_DAYS, MAX_RISK_PCT, MAX_STOP_ATR, MIN_ATR_PCT as DAYTRADE_MIN_ATR_PCT,
-    MIN_RVOL, MIN_STOP_ATR, OPENING_RANGE_MINUTES, TARGET_R,
+    MIN_RVOL, MIN_STOP_ATR, TARGET_R,
 )
 from daytrade_feedback import apply_feedback, build_feedback, feedback_line
 from daytrade_alerts import (
-    DAYTRADE_LOG_URL, FIRST_ALERT as DAYTRADE_FIRST_ALERT, LAST_ALERT as DAYTRADE_LAST_ALERT, MIN_SCORE as DAYTRADE_MIN_SCORE,
+    DAYTRADE_LOG_URL, FIRST_ALERT as DAYTRADE_FIRST_ALERT, LAST_ALERT as DAYTRADE_LAST_ALERT,
     TOP_N as DAYTRADE_TOP_N, fetch_published_alerts, summarize_daytrades,
     MAX_ALERTS_PER_DAY as DAYTRADE_MAX_PER_DAY, SPY_BLOCK_CHANGE,
 )
@@ -409,11 +409,11 @@ def render_daytrade_scanner() -> None:
         st.caption(
             f"The {LARGECAP_UNIVERSE} most traded US stocks above {LARGECAP_MIN_MARKET_CAP / 1e9:,.0f}B USD market cap with "
             f"at least {LARGECAP_MIN_DOLLAR_VOLUME / 1e6:,.0f}M USD traded a day, on 5-minute bars. The trigger is the "
-            f"{OPENING_RANGE_MINUTES}-minute opening-range high (the pre-market high before the open). Listed: within "
+            "prior day's high, the rule that held up best in a two-year backtest. Listed: within "
             f"{MAX_BELOW_TRIGGER:.0%} under the trigger or up to {MAX_EXTENSION:.1%} through it, above VWAP, on at least "
             f"{MIN_RVOL:.1f}x the usual volume for this time of day, with an average daily range (ATR) of at least "
-            f"{DAYTRADE_MIN_ATR_PCT:.1%}. Risk is measured from the entry. Stops sit under the tighter of the opening-range low and "
-            f"VWAP, {MIN_STOP_ATR:g}-{MAX_STOP_ATR:g} ATR below the entry (at most {MAX_RISK_PCT:.0%}); targets are {TARGET_R:.0f}R."
+            f"{DAYTRADE_MIN_ATR_PCT:.1%}. Risk is measured from the entry. Stops sit under VWAP, "
+            f"{MIN_STOP_ATR:g}-{MAX_STOP_ATR:g} ATR below the entry (at most {MAX_RISK_PCT:.0%}); targets are {TARGET_R:.0f}R."
         )
     with button_col:
         if st.button("Run Day-Trade Scan", width="stretch"):
@@ -521,11 +521,12 @@ def render_daytrade_scanner() -> None:
     )
     st.caption(
         f"Shares risk {risk_pct * size_factor:.2f}% of a {account_size:,.0f} USD account from entry to stop{size_note}. "
-        f"During the session the top {DAYTRADE_TOP_N} breakouts scoring {DAYTRADE_MIN_SCORE:.0f}+ are sent to Telegram "
+        f"During the session the top {DAYTRADE_TOP_N} breakouts by score are sent to Telegram "
         f"({DAYTRADE_FIRST_ALERT:%H:%M}-{DAYTRADE_LAST_ALERT:%H:%M} New York) and scored at the close in the Track Record tab. "
-        f"At most {DAYTRADE_MAX_PER_DAY} alerts a day, none while SPY is down {abs(SPY_BLOCK_CHANGE):.1f}% or more, a higher bar while "
-        "SPY is under its VWAP, and an AI grade of C drops a setup when the AI key is set. A trade stays open, overnight "
-        f"if needed, until its stop or target, or the close after {MAX_HOLD_DAYS} trading days. "
+        f"At most {DAYTRADE_MAX_PER_DAY} alerts a day, none while SPY is down {abs(SPY_BLOCK_CHANGE):.1f}% or more or "
+        "under its VWAP, and an AI grade of C drops a setup when the AI key is set. A trade stays open, overnight "
+        f"only while in profit at the close and never into earnings, until its stop or target or the close after "
+        f"{MAX_HOLD_DAYS} trading days. "
         "Screening output is informational, not investment advice."
     )
 
