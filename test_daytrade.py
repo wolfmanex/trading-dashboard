@@ -289,7 +289,7 @@ class DayTradeAlertTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "daytrade_alerts.csv")
             for _ in range(2):
-                daytrade_alerts.check_daytrades(path, now, lambda message: sent.append(message) or True, scan=self.results)
+                daytrade_alerts.check_daytrades(path, now, lambda message: sent.append(message) or True, scan=self.results, earnings={})
             saved = daytrade_alerts.read_alerts(path)
         self.assertEqual(len(sent), 1)
         self.assertIn("<b>AAA</b>", sent[0])
@@ -366,7 +366,7 @@ class DayTradeAlertTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "daytrade_alerts.csv")
             self.carried_alert(Outcome="Open").to_csv(path, index=False)
-            daytrade_alerts.check_daytrades(path, now, lambda message: sent.append(message) or True, scan=self.results)
+            daytrade_alerts.check_daytrades(path, now, lambda message: sent.append(message) or True, scan=self.results, earnings={})
         self.assertEqual(sent, [])
 
     def test_missing_alert_file_is_empty(self):
@@ -417,7 +417,8 @@ class DayTradeRuleTests(unittest.TestCase):
         bars.iloc[-1, bars.columns.get_loc("High")] = 110   # would hit target on day 6, too late
         result = evaluate_daytrade(100, 99, 102, bars)
         self.assertEqual(result, {"Outcome": "Time", "Exit": 100.5, "R": 0.5, "Exit Date": "2026-11-09"})
-        self.assertEqual(evaluate_daytrade(100, 99, 102, bars.iloc[:6])["Outcome"], "Open")
+        self.assertEqual(evaluate_daytrade(100, 99, 102, bars.iloc[:6])["Outcome"], "Time")   # out at the 5th close
+        self.assertEqual(evaluate_daytrade(100, 99, 102, bars.iloc[:5])["Outcome"], "Open")
 
     def test_recap_closes_on_time_at_the_fifth_close(self):
         days = ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06", "2026-11-09"]
@@ -441,7 +442,7 @@ class DayTradeRuleTests(unittest.TestCase):
         ranked.attrs.update({"analyzed": 4, "benchmark_change": spy_change, "benchmark_vwap_gap": vwap_gap})
         return lambda: ranked
 
-    def run_check(self, existing=None, scan=None, grade=lambda picks, feedback, note: picks):
+    def run_check(self, existing=None, scan=None, grade=lambda picks, feedback, note: picks, earnings=None):
         import os, tempfile
         sent = []
         with tempfile.TemporaryDirectory() as folder:
@@ -450,7 +451,7 @@ class DayTradeRuleTests(unittest.TestCase):
                 existing.to_csv(path, index=False)
             daytrade_alerts.check_daytrades(
                 path, datetime(2026, 10, 30, 11, 0, tzinfo=EASTERN), lambda message: sent.append(message) or True,
-                scan=scan or self.scan(), grade=grade,
+                scan=scan or self.scan(), grade=grade, earnings=earnings or {},
             )
             return sent, daytrade_alerts.read_alerts(path)
 
@@ -487,3 +488,77 @@ class DayTradeRuleTests(unittest.TestCase):
         with mock.patch("llm_engine.is_ai_configured", return_value=True), \
                 mock.patch("llm_engine.generate_json", side_effect=RuntimeError("quota")):
             self.assertEqual(daytrade_alerts.grade_picks(picks, feedback, ""), picks)
+
+
+class SaferHoldingTests(unittest.TestCase):
+    """Hold overnight only in profit, never into earnings, and replay old trades under the new rule."""
+
+    def two_days(self, first_close, second_high=100.6):
+        first = day_bars("2026-11-23", "10:00", "16:00", 100.3, 1000, high_pad=0.1, low_pad=0.1)
+        first.iloc[-1, first.columns.get_loc("Close")] = first_close
+        second = day_bars("2026-11-24", "09:30", "16:00", 100.3, 1000, high_pad=0.1, low_pad=0.1)
+        second.iloc[5, second.columns.get_loc("High")] = second_high
+        return pd.concat([first, second])
+
+    def test_a_losing_trade_is_closed_at_the_bell(self):
+        result = evaluate_daytrade(100.0, 99.0, 102.0, self.two_days(first_close=99.8, second_high=103))
+        self.assertEqual(result, {"Outcome": "Bell", "Exit": 99.8, "R": -0.2, "Exit Date": "2026-11-23"})
+
+    def test_a_winning_trade_is_held_overnight(self):
+        result = evaluate_daytrade(100.0, 99.0, 102.0, self.two_days(first_close=100.5, second_high=103))
+        self.assertEqual((result["Outcome"], result["Exit Date"]), ("Target", "2026-11-24"))
+
+    def test_never_held_into_earnings(self):
+        bars = self.two_days(first_close=100.5, second_high=103)
+        result = evaluate_daytrade(100.0, 99.0, 102.0, bars, earnings_date="2026-11-24")
+        self.assertEqual(result, {"Outcome": "Earnings", "Exit": 100.5, "R": 0.5, "Exit Date": "2026-11-23"})
+        # Reporting later than the next session doesn't cut the trade short.
+        self.assertEqual(evaluate_daytrade(100.0, 99.0, 102.0, bars, earnings_date="2026-11-30")["Outcome"], "Target")
+
+    def test_unfinished_day_is_left_open(self):
+        bars = self.two_days(first_close=99.8)
+        self.assertEqual(evaluate_daytrade(100.0, 99.0, 102.0, bars.iloc[:5], last_day_complete=False)["Outcome"], "Open")
+
+    def test_trades_closed_under_the_old_rule_are_replayed_once(self):
+        old = pd.DataFrame([{
+            "Date": "2026-11-23", "Time": "10:00", "Ticker": "AAA", "Price": 100.0, "Stop": 99.0, "Target": 102.0,
+            "Outcome": "Stop", "Exit": 97.0, "R": -3.0, "Exit Date": "2026-11-24", "Close R": -0.2,
+        }]).reindex(columns=daytrade_alerts.DAYTRADE_COLUMNS)
+        self.assertTrue(daytrade_alerts.needs_replay(old, "2026-11-30").all())
+        scored = daytrade_alerts.score_alerts(
+            old, "2026-11-30", {"AAA": self.two_days(first_close=99.8)}, {"AAA": ["2026-11-02", "2026-12-03"]},
+        )
+        self.assertEqual((scored.loc[0, "Outcome"], scored.loc[0, "R"]), ("Bell", -0.2))
+        self.assertEqual(scored.loc[0, "Earnings"], "2026-12-03")
+        self.assertFalse(daytrade_alerts.needs_replay(scored, "2026-11-30").any())
+        # Too old for 5-minute bars: left as it was.
+        self.assertFalse(daytrade_alerts.needs_replay(old, "2027-02-01").any())
+
+    def test_alert_names_the_earnings_date(self):
+        import os, tempfile
+        ranked = rank_daytrade_candidates({"AAA": make_setup()})
+        ranked.attrs.update({"analyzed": 1, "benchmark_change": 0.4})
+        sent = []
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "daytrade_alerts.csv")
+            daytrade_alerts.check_daytrades(
+                path, datetime(2026, 10, 30, 11, 0, tzinfo=EASTERN), lambda message: sent.append(message) or True,
+                scan=lambda: ranked, grade=lambda picks, feedback, note: picks, earnings={"AAA": ["2026-11-03"]},
+            )
+            saved = daytrade_alerts.read_alerts(path)
+        self.assertIn("reports 2026-11-03, out at the close before", sent[0])
+        self.assertEqual(saved.loc[0, "Earnings"], "2026-11-03")
+        self.assertEqual(saved.loc[0, "Exit Rule"], daytrade_alerts.EXIT_RULE)
+
+    def test_earnings_by_symbol_keeps_every_date_and_skips_failed_days(self):
+        from datetime import date
+        from earnings_engine import nasdaq_earnings_by_symbol, next_report
+
+        def fetch(day):
+            if day == date(2026, 11, 25):
+                raise RuntimeError("timeout")
+            return {"data": {"rows": [{"symbol": "aaa"}]}}
+        calendar = nasdaq_earnings_by_symbol(date(2026, 11, 23), date(2026, 11, 29), fetch=fetch)
+        self.assertEqual(calendar["AAA"], ["2026-11-23", "2026-11-24", "2026-11-26", "2026-11-27"])
+        self.assertEqual(next_report(calendar, "aaa", "2026-11-25"), "2026-11-26")
+        self.assertIsNone(next_report(calendar, "BBB", "2026-11-25"))
