@@ -1,0 +1,33 @@
+name: Swing backtest
+
+# Downloads ~3 years of daily bars for a wide small-cap universe (swing_data.py) and replays the
+# small-cap breakout scanner's rules and variants over them (swing_backtest.py). Yahoo and Nasdaq
+# answer GitHub's runners. The report is in the job summary; the data is also printed into the log
+# so it can be rebuilt with `python swing_data.py decode LOG OUT`. Runs on demand, and on a push that changes the backtest.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - swing_data.py
+      - swing_backtest.py
+      - .github/workflows/swing-backtest.yml
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt tabulate
+      - name: Download daily bars
+        run: python swing_data.py download --out swing-data.npz.xz --print
+      - name: Run the backtest
+        if: hashFiles('swing_backtest.py') != ''
+        run: python swing_backtest.py --data swing-data.npz.xz --out swing-results && cat swing-results/report.md >> "$GITHUB_STEP_SUMMARY"
