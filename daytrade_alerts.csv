@@ -285,3 +285,4 @@ Date,Time,Ticker,Price,Trigger,Stop,Target,RVOL,Day Score,Outcome,Exit,R,Exit Da
 2026-11-25,13:15,NVDA,146.14,145.88,142.6,152.44,3.1,60.7,Open,150.62,1.27,,1.0,0.88,,,,,,,,,,
 2026-11-25,13:30,AAPL,354.62,353.84,347.97,365.58,4.18,78.8,Open,358.7,0.61,,1.0,0.12,,,,,,,,,,
 2026-11-27,11:30,IONQ,25.0,24.95,24.25,26.51,2.13,80.2,Open,24.82,-0.25,,0.0,-0.25,OR high,3.0,6.25,5.03,1.21,2.1,82.3,12.18,B,"A strong day score of 80 and wide daily range provide upside potential, but minimal penetration beyond the trigger level carries a poor historical win rate."
+2026-11-30,12:15,GLW,109.85,109.23,106.55,116.44,2.07,81.1,Open,,,,,,OR high,3.0,4.77,4.49,0.28,0.0,81.1,7.22,B,"Strong relative strength and an expansive daily range support the path to the target, though high day-score alerts historically face headwinds."
