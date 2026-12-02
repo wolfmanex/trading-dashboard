@@ -39,6 +39,7 @@ from signal_log import (
 )
 from scheduled_scan import TOP_N as ALERTED_TOP_N
 from track_record_export import build_track_record_workbook
+import breakout20
 from breakout_engine import MIN_ATR_PCT, MIN_STOP_PCT
 from daytrade_engine import (
     MAX_BELOW_TRIGGER, MAX_EXTENSION, MAX_HOLD_DAYS, MAX_RISK_PCT, MAX_STOP_ATR, MIN_ATR_PCT as DAYTRADE_MIN_ATR_PCT,
@@ -238,6 +239,15 @@ def load_daytrade_ticker():
 
 def match_timeframe_to_horizon():
     st.session_state.timeframe = "15m" if st.session_state.analysis_mode == INTRADAY_MODE else "1d"
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def load_breakout_alerts():
+    """The 20-day breakout paper alerts the market session publishes on the signal-log branch."""
+    return breakout20.fetch_published_alerts(
+        get_configured_secret("BREAKOUT_LOG_URL") or breakout20.BREAKOUT_LOG_URL,
+        token=get_configured_secret("GITHUB_JOURNAL_TOKEN"),
+    )
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -1315,15 +1325,20 @@ with track_tab:
             daytrade_log, daytrade_log_error = load_daytrade_alerts(), None
         except Exception as error:
             daytrade_log, daytrade_log_error = None, error
+        try:
+            breakout_log, breakout_log_error = load_breakout_alerts(), None
+        except Exception as error:
+            breakout_log, breakout_log_error = None, error
 
         if (signal_log is not None and not signal_log.empty) or (daytrade_log is not None and not daytrade_log.empty):
             st.download_button(
                 "Export to Excel",
-                data=build_track_record_workbook(signal_log, daytrade_log, top_n=ALERTED_TOP_N),
+                data=build_track_record_workbook(signal_log, daytrade_log, top_n=ALERTED_TOP_N, breakout_log=breakout_log),
                 file_name=f"track-record-{pd.Timestamp.today():%Y-%m-%d}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 key="export_track_record",
-                help="Summary, every logged swing signal, the AI-grade split and the large-cap day trades, one sheet each.",
+                help="Summary, every logged swing signal, the AI-grade split, the large-cap day trades and the 20-day "
+                "breakouts, one sheet each.",
             )
         if signal_log_error is not None:
             st.error(f"Signal log unavailable: {signal_log_error}")
@@ -1476,6 +1491,49 @@ with track_tab:
                         "Points": st.column_config.NumberColumn("Points", format="%+.1f"),
                     },
                 )
+
+        st.divider()
+        st.subheader("20-Day Breakouts (Paper Swing)")
+        st.caption(
+            "Large-caps breaking their prior 20-day high on at least 2x relative volume, sent to Telegram from 10:30 to "
+            f"15:30 New York. Stop {breakout20.STOP_ATR:g} ATR under the alert price, target {breakout20.TARGET_R:g}R, out "
+            f"after {breakout20.MAX_HOLD_DAYS} trading days at the latest; no bell or earnings exit. In the 2-year backtest "
+            "this made +0.21R a trade against +0.04R for random entries in the same stocks. It is a paper list until a few "
+            "months of live signals confirm it."
+        )
+        if breakout_log_error is not None:
+            st.error(f"20-day breakout alerts unavailable: {breakout_log_error}")
+        if breakout_log is not None and breakout_log.empty:
+            st.info("No 20-day breakout alerts yet. They start with the next market session.")
+        elif breakout_log is not None:
+            bo_summary = breakout20.summarize(breakout_log)
+            bo1, bo2, bo3, bo4, bo5 = st.columns(5)
+            bo1.metric("Closed", bo_summary["trades"])
+            bo2.metric("Open", bo_summary["open"], help=f"Marked at {bo_summary['open_r']:+.2f}R in total at the last close.")
+            bo3.metric("Win Rate", f"{bo_summary['win_rate_pct']}%" if bo_summary["trades"] else "N/A")
+            bo4.metric("Average R", f"{bo_summary['average_r']:+.2f}R" if bo_summary["trades"] else "N/A")
+            bo5.metric("Total R", f"{bo_summary['total_r']:+.1f}R" if bo_summary["trades"] else "N/A")
+            if bo_summary["trades"]:
+                held = f", held {bo_summary['average_days']} trading days on average" if bo_summary.get("average_days") is not None else ""
+                st.caption(
+                    f"{bo_summary['trades']} closed: {bo_summary['target_pct']}% at target, {bo_summary['stop_pct']}% stopped "
+                    f"out, {bo_summary['time_pct']}% out on time{held}. About 100 closed trades are needed to judge it."
+                )
+            bo_view = breakout_log.sort_values(["Date", "Time"], ascending=False).copy()
+            bo_view["Exit Date"] = bo_view["Exit Date"].fillna("")
+            st.dataframe(
+                bo_view, hide_index=True, width="stretch",
+                column_config={
+                    "Price": st.column_config.NumberColumn("Alert Price", format="$%.2f"),
+                    "Trigger": st.column_config.NumberColumn("20-Day High", format="$%.2f"),
+                    "Stop": st.column_config.NumberColumn("Stop", format="$%.2f"),
+                    "Target": st.column_config.NumberColumn("Target", format="$%.2f"),
+                    "RVOL": st.column_config.NumberColumn("RVOL", format="%.1fx"),
+                    "Exit": st.column_config.NumberColumn("Exit / Mark", format="$%.2f", help="The mark at the last close while open."),
+                    "R": st.column_config.NumberColumn("R", format="%+.2f"),
+                    "Days Held": st.column_config.NumberColumn("Days", format="%d"),
+                },
+            )
 
 with journal_tab:
     if journal_tab.open:
