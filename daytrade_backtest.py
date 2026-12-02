@@ -471,7 +471,34 @@ def idea_variants(bar_minutes: int = 60) -> list:
     return out
 
 
-def run(day_sets: dict, spy: dict, variants: list, spy_trend: dict = None) -> tuple:
+def control_r(day_sets: dict, trades: pd.DataFrame, variant: Variant, draws: int = 5, seed: int = 7) -> float:
+    """Average R of random entries: for each trade, the same stock on random days, entered at the same time
+    of day with the same risk % and the same exit rules. What a variant makes above this is what its entry
+    signal adds; what the control makes on its own is the drift of these stocks (survivorship included)."""
+    rng = np.random.default_rng(seed)
+    results = []
+    for _, trade in trades.iterrows():
+        days = day_sets.get(trade["Ticker"])
+        if not days or len(days) <= MIN_PRIOR_DAYS:
+            continue
+        bar = days[0]["bar"]
+        hour, minute = (int(x) for x in trade["Time"].split(":"))
+        slot = (hour * 60 + minute - OPEN_MINUTE) // bar - 1
+        for index in rng.integers(MIN_PRIOR_DAYS, len(days), size=draws):
+            day = days[index]
+            if slot < 0 or slot >= len(day["close"]):
+                continue
+            entry = float(day["close"][slot])
+            risk = entry * trade["Risk %"] / 100
+            if risk <= 0:
+                continue
+            target = entry + variant.target_r * risk if variant.target_r else None
+            _, exit_price, _ = _play_out(days, int(index), slot + 1, entry, entry - risk, target, variant.exit, variant.max_hold)
+            results.append((exit_price - entry) / risk - COST_PCT * entry / risk)
+    return round(float(np.mean(results)), 3) if results else None
+
+
+def run(day_sets: dict, spy: dict, variants: list, spy_trend: dict = None, control: bool = False) -> tuple:
     trades = []
     for variant in variants:
         for ticker, days in day_sets.items():
@@ -481,7 +508,11 @@ def run(day_sets: dict, spy: dict, variants: list, spy_trend: dict = None) -> tu
     rows = []
     for variant in variants:
         subset = frame[frame["Variant"] == variant.name] if not frame.empty else frame
-        rows.append({"Variant": variant.name, **summarize(subset, all_dates), **{f"_{k}": v for k, v in asdict(variant).items()}})
+        row = {"Variant": variant.name, **summarize(subset, all_dates)}
+        if control and not subset.empty:
+            row["Control R"] = control_r(day_sets, subset, variant)
+            row["Edge vs Control"] = round(row["Avg R"] - row["Control R"], 3) if row["Control R"] is not None else None
+        rows.append({**row, **{f"_{k}": v for k, v in asdict(variant).items()}})
     return pd.DataFrame(rows), frame
 
 
@@ -543,7 +574,7 @@ def download_earnings(tickers: list) -> dict:
 def report(stage1: pd.DataFrame, stage2: pd.DataFrame, baselines: pd.DataFrame, info: dict,
            stage3: pd.DataFrame = None) -> str:
     columns = ["Variant", "Trades", "Per Day", "Win %", "Avg R", "Total R", "Profit Factor", "t", "1st Half R",
-               "2nd Half R", "R by Quarter", "First 6/Day R", "Max DD R", "Target %", "Stop %"]
+               "2nd Half R", "R by Quarter", "First 6/Day R", "Max DD R", "Target %", "Stop %", "Control R", "Edge vs Control"]
 
     def table(frame):
         frame = frame[[c for c in columns if c in frame]].copy()
@@ -566,7 +597,9 @@ def report(stage1: pd.DataFrame, stage2: pd.DataFrame, baselines: pd.DataFrame, 
         lines += [
             "## Stage 3: catalysts, daily trend and multi-day breakouts", "",
             f"Earnings dates found for {info.get('earnings_tickers', 0)} of {info['tickers']} stocks. "
-            "D20/D252 = prior 20-day / 52-week high; 'swing' exits only at the stop, the target or after max days.", "",
+            "D20/D252 = prior 20-day / 52-week high; 'swing' exits only at the stop, the target or after max days. "
+            "'Control R' = the same stocks entered on random days at the same time, risk and exits; "
+            "'Edge vs Control' is what the entry signal adds beyond the stocks' own drift.", "",
             table(stage3.sort_values("Avg R", ascending=False)), "",
         ]
     return "\n".join(lines)
@@ -604,7 +637,7 @@ def main(argv=None) -> int:
     ranked = stage1[stage1["Trades"] >= 100].sort_values("Avg R", ascending=False)
     best = [Variant(**{k[1:]: row[k] for k in row.index if k.startswith("_")}) for _, row in ranked.head(3).iterrows()]
     stage2, trades2 = run(day_sets, spy, [v for base in best for v in refinement_variants(base)])
-    stage3, trades3 = run(day_sets, spy, idea_variants(args.bars), spy_trend=spy_trend)
+    stage3, trades3 = run(day_sets, spy, idea_variants(args.bars), spy_trend=spy_trend, control=True)
 
     os.makedirs(args.out, exist_ok=True)
     info = {"tickers": len(day_sets), "days": len(dates), "first": dates[0] if dates else "", "last": dates[-1] if dates else "",

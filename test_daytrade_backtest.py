@@ -158,6 +158,17 @@ class IdeaVariantTests(unittest.TestCase):
         bell = bt.simulate_ticker("AAA", days, replace(swing, exit="hold"), spy={})
         self.assertEqual(bell[0]["Outcome"], "Bell")
 
+    def test_control_enters_the_same_stock_on_random_days(self):
+        quiet_days = [quiet(d) for d in ["2026-11-09", "2026-11-10", "2026-11-11", "2026-11-12", "2026-11-13"] + self.prior]
+        days = {"AAA": stock(quiet_days + [breakout("2026-11-20", np.linspace(101.8, 106, 20))])}
+        variant = replace(bt.LIVE_27NOV, mode="close", exit="flat")
+        summary, trades = bt.run(days, {}, [variant], control=True)
+        self.assertEqual(len(trades), 1)
+        control = summary.loc[0, "Control R"]
+        self.assertTrue(np.isfinite(control))
+        self.assertLess(control, summary.loc[0, "Avg R"])   # random days are flat; the breakout ran to target
+        self.assertAlmostEqual(summary.loc[0, "Edge vs Control"], summary.loc[0, "Avg R"] - control, places=3)
+
     def test_idea_variants_have_unique_names(self):
         for bars in (5, 60):
             names = [v.name for v in bt.idea_variants(bars)]
