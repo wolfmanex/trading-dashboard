@@ -1,4 +1,5 @@
-"""Excel export of the Track Record tab: summary, swing signal log, AI-grade split and large-cap day trades."""
+"""Excel export of the Track Record tab: summary, swing signal log, AI-grade split, large-cap day trades and
+20-day breakouts."""
 import io
 from datetime import datetime
 
@@ -8,6 +9,7 @@ from openpyxl.utils import get_column_letter
 
 from daytrade_feedback import build_feedback
 from daytrade_alerts import summarize_daytrades
+import breakout20
 from signal_log import summarize_by_grade, summarize_log
 
 PRICE_FORMAT = "$#,##0.00"
@@ -40,7 +42,8 @@ def _numeric(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
-def _summary_rows(signal_log: pd.DataFrame, daytrade_log: pd.DataFrame, top_n: int) -> pd.DataFrame:
+def _summary_rows(signal_log: pd.DataFrame, daytrade_log: pd.DataFrame, top_n: int,
+                  breakout_log: pd.DataFrame = None) -> pd.DataFrame:
     rows = []
     if signal_log is not None:
         for scope, max_rank in [(f"Swing: top {top_n} (sent as alerts)", top_n), ("Swing: all logged setups", None)]:
@@ -73,6 +76,20 @@ def _summary_rows(signal_log: pd.DataFrame, daytrade_log: pd.DataFrame, top_n: i
             "First Scan": dates.min() if not dates.empty else None,
             "Last Scan": dates.max() if not dates.empty else None,
         })
+    if breakout_log is not None:
+        summary = breakout20.summarize(breakout_log)
+        dates = breakout_log["Date"].dropna() if not breakout_log.empty else pd.Series(dtype=str)
+        rows.append({
+            "Scope": "20-day breakouts (paper swing)",
+            "Signals": summary["signals"],
+            "Closed Trades": summary["trades"],
+            "Open": summary["open"],
+            "Win Rate %": summary.get("win_rate_pct"),
+            "Average R": summary.get("average_r"),
+            "Total R": summary.get("total_r"),
+            "First Scan": dates.min() if not dates.empty else None,
+            "Last Scan": dates.max() if not dates.empty else None,
+        })
     return pd.DataFrame(rows)
 
 
@@ -95,12 +112,12 @@ def _write_sheet(writer, frame: pd.DataFrame, name: str, formats: dict = None) -
 
 
 def build_track_record_workbook(signal_log: pd.DataFrame = None, daytrade_log: pd.DataFrame = None,
-                                top_n: int = 10, generated: datetime = None) -> bytes:
+                                top_n: int = 10, generated: datetime = None, breakout_log: pd.DataFrame = None) -> bytes:
     """An .xlsx with one sheet per Track Record table. Either log may be None when it couldn't be loaded."""
     generated = generated or datetime.now()
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        summary = _summary_rows(signal_log, daytrade_log, top_n)
+        summary = _summary_rows(signal_log, daytrade_log, top_n, breakout_log)
         _write_sheet(writer, summary, "Summary", {"Avg Return %": PCT_FORMAT, "Avg IWM %": PCT_FORMAT})
         note_row = len(summary) + 3
         sheet = writer.sheets["Summary"]
@@ -129,4 +146,10 @@ def build_track_record_workbook(signal_log: pd.DataFrame = None, daytrade_log: p
             feedback = build_feedback(daytrade_log)
             if not feedback["table"].empty:
                 _write_sheet(writer, feedback["table"], "Day-Trade Feedback")
+
+        if breakout_log is not None:
+            breakouts = breakout_log.copy()
+            if not breakouts.empty:
+                breakouts = breakouts.sort_values(["Date", "Time"], ascending=False)
+            _write_sheet(writer, _numeric(breakouts), "20-Day Breakouts")
     return buffer.getvalue()

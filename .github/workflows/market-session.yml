@@ -54,6 +54,7 @@ jobs:
             signal-log-data/intraday_alerts.csv
             signal-log-data/position_alerts.csv
             signal-log-data/daytrade_alerts.csv
+            signal-log-data/breakout20_alerts.csv
           if-no-files-found: ignore
           retention-days: 1
 
@@ -101,7 +102,7 @@ jobs:
           python - <<'EOF'
           import os
           import pandas as pd
-          for name in ["intraday_alerts.csv", "position_alerts.csv", "daytrade_alerts.csv"]:
+          for name in ["intraday_alerts.csv", "position_alerts.csv", "daytrade_alerts.csv", "breakout20_alerts.csv"]:
               saved, kept = os.path.join("morning-alerts", name), os.path.join("signal-log-data", name)
               if not os.path.exists(saved):
                   continue
@@ -141,13 +142,15 @@ jobs:
           AFTERNOON_CHECKS: ${{ needs.afternoon.outputs.checks }}
         run: >
           python daily_check.py recap --log signal-log-data/signal_log.csv --journal signal-log-data/journal.csv
-          --daytrades signal-log-data/daytrade_alerts.csv
+          --daytrades signal-log-data/daytrade_alerts.csv --breakouts signal-log-data/breakout20_alerts.csv
           --checks $(( ${MORNING_CHECKS:-0} + ${AFTERNOON_CHECKS:-0} ))
       - name: Save the signal log
         working-directory: signal-log-data
         run: |
           git add signal_log.csv
-          if [ -f daytrade_alerts.csv ]; then git add daytrade_alerts.csv; fi
+          for file in daytrade_alerts.csv breakout20_alerts.csv; do
+            if [ -f "$file" ]; then git add "$file"; fi
+          done
           git diff --cached --quiet && exit 0
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

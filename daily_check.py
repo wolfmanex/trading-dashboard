@@ -228,7 +228,8 @@ def daytrade_lines(daytrade_path: str, today: str) -> list:
     return daytrade_recap_lines(alerts, today)
 
 
-def recap(log_path: str, journal_path: str, notify, checks: int = None, daytrade_path: str = None) -> int:
+def recap(log_path: str, journal_path: str, notify, checks: int = None, daytrade_path: str = None,
+          breakout_path: str = None) -> int:
     now = datetime.now(EASTERN)
     today = now.date().isoformat()
     log = read_log(log_path)
@@ -246,6 +247,13 @@ def recap(log_path: str, journal_path: str, notify, checks: int = None, daytrade
             message += ["", "<b>Large-cap day trades</b>"] + daytrade_lines(daytrade_path, today)
         except Exception as error:
             message += ["", "<b>Large-cap day trades</b>", f"Could not score today's alerts: {escape(str(error))}"]
+    if breakout_path:
+        import breakout20
+        title = "<b>20-day breakouts (paper swing)</b>"
+        try:
+            message += ["", title] + breakout20.recap(breakout_path, today)
+        except Exception as error:
+            message += ["", title, f"Could not score the breakouts: {escape(str(error))}"]
     try:
         scan_runs = runs_today(SCAN_WORKFLOW, now.date())
         lines = [f"Morning scan {run_line(scan_runs)}."]
@@ -268,6 +276,7 @@ def main(argv=None) -> int:
     parser.add_argument("--log", default="signal_log.csv", help="Signal log CSV (recap).")
     parser.add_argument("--journal", help="Trade journal CSV (recap).")
     parser.add_argument("--daytrades", help="Large-cap day-trade alerts CSV (recap); outcomes are written back.")
+    parser.add_argument("--breakouts", help="20-day breakout alerts CSV (recap); outcomes are written back.")
     args = parser.parse_args(argv)
 
     token, chat_id = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
@@ -309,7 +318,7 @@ def main(argv=None) -> int:
     if not is_trading_day(today):
         print(f"Market closed today ({today:%a %d %b}); no recap.")
         return 0
-    return recap(args.log, args.journal, notify, args.checks, args.daytrades)
+    return recap(args.log, args.journal, notify, args.checks, args.daytrades, args.breakouts)
 
 
 if __name__ == "__main__":

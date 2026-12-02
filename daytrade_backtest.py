@@ -20,7 +20,17 @@ rule. Everything is decided from bars that had closed by then (point in time):
   variants; exits at the stop/target, otherwise per the exit rule: "flat" at the close, or "hold" =
   overnight only while in profit, at most 5 days (the live rule).
 
-Not modelled: earnings dates (the live rule exits before them), the AI grade and the track-record
+Stage 3 tests ideas beyond the live rule, using daily bars (3 years) alongside the intraday ones:
+
+- Catalyst: only stocks that gapped up at least N% from the prior close, or that reported earnings
+  since the prior session (from Yahoo's earnings dates).
+- Daily trend: only stocks whose prior close is above their 20- and 50-day averages, optionally also
+  SPY above its 50-day average.
+- Multi-day breakouts: the trigger is the prior 20-day or 52-week high (D20/D252), and the "swing"
+  exit holds for up to `max_hold` trading days with no bell exit (stop, target or time only). A swing
+  variant takes no new trade in a stock while its last one is still open.
+
+Not modelled: earnings exits (the live rule exits before them), the AI grade and the track-record
 score adjustment, and today's universe is used for the whole period (a mild survivorship bias).
 A 0.05% round-trip cost is charged on every trade.
 """
@@ -44,7 +54,7 @@ MIN_PRIOR_DAYS = 3
 
 @dataclass(frozen=True)
 class Variant:
-    trigger: str = "OR30"          # OR5, OR15, OR30, PMH, PDH
+    trigger: str = "OR30"          # OR5, OR15, OR30, OR60, PMH, PDH, D20, D252
     mode: str = "poll"             # poll, close, stop
     min_rvol: float = 2.0
     min_atr_pct: float = 1.5
@@ -53,7 +63,11 @@ class Variant:
     first_entry_minute: int = 0    # minutes after the open before entries are allowed (on top of the range)
     stop: str = "live"             # live, atr0.5, atr1
     target_r: float = 2.0          # 0 = no target
-    exit: str = "hold"             # hold, flat
+    exit: str = "hold"             # hold, flat, swing
+    min_gap_pct: float = 0.0       # catalyst: open at least this far above the prior close
+    earnings: bool = False         # catalyst: only on the first session after an earnings report
+    trend: str = "none"            # none, stock (above 20- and 50-day averages), stock+spy (and SPY above its 50-day)
+    max_hold: int = 5              # trading days a hold/swing trade may stay open
 
     @property
     def name(self) -> str:
@@ -62,6 +76,14 @@ class Variant:
                  f"{self.target_r:g}R" if self.target_r else "noTarget", self.exit]
         if self.first_entry_minute:
             parts.append(f"from+{self.first_entry_minute}m")
+        if self.min_gap_pct:
+            parts.append(f"gap{self.min_gap_pct:g}")
+        if self.earnings:
+            parts.append("earnings")
+        if self.trend != "none":
+            parts.append(f"trend-{self.trend}")
+        if self.max_hold != 5:
+            parts.append(f"max{self.max_hold}d")
         return " ".join(parts)
 
 
@@ -121,6 +143,53 @@ def prepare_days(bars: pd.DataFrame, bar_minutes: int = 5) -> list:
     return days
 
 
+def daily_features(daily: pd.DataFrame) -> dict:
+    """{date: {"prev_close", "sma20", "sma50", "high20", "high252"}} from daily bars, each known before
+    that day's open (everything is shifted one day)."""
+    if daily is None or daily.empty or "Close" not in daily:
+        return {}
+    daily = daily.dropna(subset=["Close", "High"])
+    close, high = daily["Close"].astype(float), daily["High"].astype(float)
+    frame = pd.DataFrame({
+        "prev_close": close.shift(1),
+        "sma20": close.rolling(20).mean().shift(1),
+        "sma50": close.rolling(50).mean().shift(1),
+        "high20": high.rolling(20).max().shift(1),
+        "high252": high.rolling(252).max().shift(1),
+    })
+    return {pd.Timestamp(ts).strftime("%Y-%m-%d"): row.to_dict() for ts, row in frame.iterrows()}
+
+
+def spy_trend_context(spy_daily: dict) -> dict:
+    """{date: SPY's prior close above its 50-day average}."""
+    return {day: bool(row["prev_close"] > row["sma50"]) for day, row in spy_daily.items()
+            if np.isfinite(row.get("sma50", np.nan))}
+
+
+def earnings_sessions(report_times: list, trading_dates: list) -> set:
+    """The first trading session after each report: the same day if it came before noon New York time,
+    otherwise the next trading day."""
+    import bisect
+    sessions = set()
+    for stamp in report_times:
+        stamp = pd.Timestamp(stamp)
+        if stamp.tzinfo is not None:
+            stamp = stamp.tz_convert("America/New_York")
+        day = stamp.strftime("%Y-%m-%d")
+        position = bisect.bisect_left(trading_dates, day) if stamp.hour < 12 else bisect.bisect_right(trading_dates, day)
+        if position < len(trading_dates):
+            sessions.add(trading_dates[position])
+    return sessions
+
+
+def attach_daily(days: list, features: dict, earnings: set = frozenset()) -> list:
+    """Add each day's daily features (or None) and its earnings flag to the intraday day dicts."""
+    for day in days:
+        day["daily"] = features.get(day["date"])
+        day["earnings"] = day["date"] in earnings
+    return days
+
+
 def spy_context(days: list) -> dict:
     """{date: (change % from the prior close per slot, above-VWAP per slot)} for the benchmark."""
     context = {}
@@ -139,6 +208,10 @@ def _stop_level(variant: Variant, entry: float, atr: float, structural: list) ->
         risk = 0.5 * atr
     elif variant.stop == "atr1":
         risk = 1.0 * atr
+    elif variant.stop in ("atr1.5", "atr2"):
+        # Wider stops for multi-day holds: up to 10% of the entry.
+        risk = min(max(float(variant.stop[3:]) * atr, entry * 0.005), entry * 0.10)
+        return entry - risk
     else:   # live: the tightest structural level leaving 0.5 ATR, never more than 1 ATR; 0.5-3% of the entry
         min_risk = max(0.5 * atr, entry * 0.005)
         max_risk = max(min(max(1.0 * atr, min_risk), entry * 0.03), min_risk)
@@ -174,13 +247,32 @@ def _play_out(days: list, start_day: int, start_slot: int, entry: float, stop: f
             return "Close", price, offset
         if offset == max_hold_days:
             return "Time", price, offset
-        if price <= entry:
+        if exit_rule != "swing" and price <= entry:
             return "Bell", price, offset
     return "Time", price, max_hold_days
 
 
-def simulate_ticker(ticker: str, days: list, variant: Variant, spy: dict, min_dollar_volume: float = 100e6) -> list:
-    """Every trade the variant takes on one stock (at most one per day)."""
+def _passes_daily_filters(variant: Variant, day: dict, previous: dict, spy_trend: dict) -> bool:
+    """Catalyst and trend filters, all known at the open."""
+    if variant.min_gap_pct:
+        if previous["day_close"] <= 0 or (day["open"][0] / previous["day_close"] - 1) * 100 < variant.min_gap_pct:
+            return False
+    if variant.earnings and not day.get("earnings"):
+        return False
+    if variant.trend != "none":
+        daily = day.get("daily")
+        if not daily or not np.isfinite(daily.get("sma50", np.nan)):
+            return False
+        if not (daily["prev_close"] > daily["sma20"] and daily["prev_close"] > daily["sma50"]):
+            return False
+        if variant.trend == "stock+spy" and not (spy_trend or {}).get(day["date"], False):
+            return False
+    return True
+
+
+def simulate_ticker(ticker: str, days: list, variant: Variant, spy: dict, min_dollar_volume: float = 100e6,
+                    spy_trend: dict = None) -> list:
+    """Every trade the variant takes on one stock (at most one per day; for swing exits, one at a time)."""
     trades = []
     if not days:
         return trades
@@ -189,9 +281,14 @@ def simulate_ticker(ticker: str, days: list, variant: Variant, spy: dict, min_do
     if range_minutes % bar:
         return trades   # the range doesn't fit these bars (e.g. OR15 on hourly bars)
     range_slots = range_minutes // bar
+    busy_until = -1   # last day index of the open swing trade
     for index in range(MIN_PRIOR_DAYS, len(days)):
+        if index <= busy_until:
+            continue
         day, prior = days[index], days[max(0, index - 5):index]
         if np.mean([p["dollar_volume"] for p in prior]) < min_dollar_volume:
+            continue
+        if not _passes_daily_filters(variant, day, days[index - 1], spy_trend):
             continue
         closes = [p["day_close"] for p in days[max(0, index - 6):index]]
         ranges = [max(p["day_high"], pc) - min(p["day_low"], pc) for p, pc in zip(prior, closes)]
@@ -208,6 +305,11 @@ def simulate_ticker(ticker: str, days: list, variant: Variant, spy: dict, min_do
             if day["pm_high"] is None:
                 continue
             trigger, structural_low = day["pm_high"], day["pm_low"]
+        elif variant.trigger in ("D20", "D252"):
+            level = (day.get("daily") or {}).get("high" + variant.trigger[1:])
+            if level is None or not np.isfinite(level):
+                continue
+            trigger, structural_low = float(level), None
         else:
             trigger, structural_low = prior[-1]["day_high"], None
         first_slot = max(range_slots, -(-variant.first_entry_minute // bar))
@@ -252,7 +354,10 @@ def simulate_ticker(ticker: str, days: list, variant: Variant, spy: dict, min_do
             if variant.mode == "stop" and fill_bar_stopped:
                 outcome, exit_price, held = "Stop", stop, 0
             else:
-                outcome, exit_price, held = _play_out(days, index, slot + 1, entry, stop, target, variant.exit)
+                outcome, exit_price, held = _play_out(days, index, slot + 1, entry, stop, target, variant.exit,
+                                                      variant.max_hold)
+            if variant.exit == "swing":
+                busy_until = index + held
             r = (exit_price - entry) / risk - COST_PCT * entry / risk
             trades.append({
                 "Variant": variant.name, "Ticker": ticker, "Date": day["date"],
@@ -324,17 +429,90 @@ def refinement_variants(base: Variant) -> list:
     return out
 
 
-def run(day_sets: dict, spy: dict, variants: list) -> tuple:
+def idea_variants(bar_minutes: int = 60) -> list:
+    """Stage 3: catalysts, the daily trend and multi-day breakouts, from the live rule and the plain
+    opening-range and prior-day-high breakouts."""
+    mode = "close" if bar_minutes == 60 else "poll"
+    orb = replace(LIVE_27NOV, trigger="OR60" if bar_minutes == 60 else "OR30", mode="stop" if bar_minutes == 60 else "poll",
+                  min_atr_pct=0)
+    pdh = replace(LIVE_27NOV, trigger="PDH", mode=mode, min_atr_pct=0, first_entry_minute=60)
+    live = replace(LIVE_NOW, mode=mode)
+    out = []
+    # 1. Catalysts: a gap up or an earnings report; no ATR minimum (the catalyst picks the movers).
+    for base in (orb, pdh):
+        for gap in (1.0, 2.0, 3.0):
+            out.append(replace(base, min_gap_pct=gap))
+        out.append(replace(base, earnings=True))
+        out.append(replace(base, min_gap_pct=2.0, min_rvol=3.0))
+    out.append(replace(live, min_gap_pct=1.0))
+    out.append(replace(live, earnings=True))
+    # 2. The daily trend.
+    for base in (orb, pdh, live):
+        out.append(replace(base, trend="stock"))
+        out.append(replace(base, trend="stock+spy"))
+    out.append(replace(orb, min_gap_pct=2.0, trend="stock"))
+    out.append(replace(pdh, min_gap_pct=2.0, trend="stock"))
+    # 3. Multi-day breakouts held for days: stop, target and time only.
+    for trigger in ("D20", "D252"):
+        swing = replace(LIVE_27NOV, trigger=trigger, mode=mode, min_atr_pct=0, min_rvol=1.5, max_ext_pct=1.5,
+                        spy_filter=False, exit="swing", stop="atr1.5", target_r=3.0, max_hold=10)
+        out.extend([
+            swing,
+            replace(swing, max_hold=20),
+            replace(swing, target_r=0, max_hold=20),
+            replace(swing, stop="atr2", target_r=2.0),
+            replace(swing, stop="atr1", target_r=2.0),
+            replace(swing, min_rvol=2.0),
+            replace(swing, trend="stock"),
+            replace(swing, trend="stock+spy"),
+            replace(swing, spy_filter=True),
+            replace(swing, min_atr_pct=2.0),
+        ])
+    return out
+
+
+def control_r(day_sets: dict, trades: pd.DataFrame, variant: Variant, draws: int = 5, seed: int = 7) -> float:
+    """Average R of random entries: for each trade, the same stock on random days, entered at the same time
+    of day with the same risk % and the same exit rules. What a variant makes above this is what its entry
+    signal adds; what the control makes on its own is the drift of these stocks (survivorship included)."""
+    rng = np.random.default_rng(seed)
+    results = []
+    for _, trade in trades.iterrows():
+        days = day_sets.get(trade["Ticker"])
+        if not days or len(days) <= MIN_PRIOR_DAYS:
+            continue
+        bar = days[0]["bar"]
+        hour, minute = (int(x) for x in trade["Time"].split(":"))
+        slot = (hour * 60 + minute - OPEN_MINUTE) // bar - 1
+        for index in rng.integers(MIN_PRIOR_DAYS, len(days), size=draws):
+            day = days[index]
+            if slot < 0 or slot >= len(day["close"]):
+                continue
+            entry = float(day["close"][slot])
+            risk = entry * trade["Risk %"] / 100
+            if risk <= 0:
+                continue
+            target = entry + variant.target_r * risk if variant.target_r else None
+            _, exit_price, _ = _play_out(days, int(index), slot + 1, entry, entry - risk, target, variant.exit, variant.max_hold)
+            results.append((exit_price - entry) / risk - COST_PCT * entry / risk)
+    return round(float(np.mean(results)), 3) if results else None
+
+
+def run(day_sets: dict, spy: dict, variants: list, spy_trend: dict = None, control: bool = False) -> tuple:
     trades = []
     for variant in variants:
         for ticker, days in day_sets.items():
-            trades.extend(simulate_ticker(ticker, days, variant, spy))
+            trades.extend(simulate_ticker(ticker, days, variant, spy, spy_trend=spy_trend))
     frame = pd.DataFrame(trades)
     all_dates = sorted({day["date"] for days in day_sets.values() for day in days})
     rows = []
     for variant in variants:
         subset = frame[frame["Variant"] == variant.name] if not frame.empty else frame
-        rows.append({"Variant": variant.name, **summarize(subset, all_dates), **{f"_{k}": v for k, v in asdict(variant).items()}})
+        row = {"Variant": variant.name, **summarize(subset, all_dates)}
+        if control and not subset.empty:
+            row["Control R"] = control_r(day_sets, subset, variant)
+            row["Edge vs Control"] = round(row["Avg R"] - row["Control R"], 3) if row["Control R"] is not None else None
+        rows.append({**row, **{f"_{k}": v for k, v in asdict(variant).items()}})
     return pd.DataFrame(rows), frame
 
 
@@ -363,9 +541,40 @@ def download(tickers: list, bar_minutes: int = 5, chunk: int = 40) -> dict:
     return frames
 
 
-def report(stage1: pd.DataFrame, stage2: pd.DataFrame, baselines: pd.DataFrame, info: dict) -> str:
+def download_daily(tickers: list, chunk: int = 50) -> dict:
+    """Three years of daily bars (for moving averages and 52-week highs)."""
+    import yfinance as yf
+    from smallcap_screener import _ticker_frame
+    frames = {}
+    for start in range(0, len(tickers), chunk):
+        part = tickers[start:start + chunk]
+        batch = yf.download(tickers=part, period="3y", interval="1d", group_by="ticker", auto_adjust=False,
+                            progress=False, threads=True)
+        for ticker in part:
+            frame = _ticker_frame(batch, ticker)
+            if not frame.empty:
+                frames[ticker] = frame
+    return frames
+
+
+def download_earnings(tickers: list) -> dict:
+    """{ticker: [report timestamps]} from Yahoo, about three years back; a ticker that fails is left out."""
+    import yfinance as yf
+    out = {}
+    for ticker in tickers:
+        try:
+            dates = yf.Ticker(ticker).get_earnings_dates(limit=16)
+            if dates is not None and not dates.empty:
+                out[ticker] = list(dates.index)
+        except Exception as error:   # noqa: BLE001 - one ticker's failure shouldn't stop the run
+            print(f"earnings dates for {ticker} failed: {error}")
+    return out
+
+
+def report(stage1: pd.DataFrame, stage2: pd.DataFrame, baselines: pd.DataFrame, info: dict,
+           stage3: pd.DataFrame = None) -> str:
     columns = ["Variant", "Trades", "Per Day", "Win %", "Avg R", "Total R", "Profit Factor", "t", "1st Half R",
-               "2nd Half R", "R by Quarter", "First 6/Day R", "Max DD R", "Target %", "Stop %"]
+               "2nd Half R", "R by Quarter", "First 6/Day R", "Max DD R", "Target %", "Stop %", "Control R", "Edge vs Control"]
 
     def table(frame):
         frame = frame[[c for c in columns if c in frame]].copy()
@@ -384,6 +593,15 @@ def report(stage1: pd.DataFrame, stage2: pd.DataFrame, baselines: pd.DataFrame, 
         "## Stage 1: entry timing (other rules as live)", "", table(stage1.sort_values("Avg R", ascending=False)), "",
         "## Stage 2: one change at a time from the best entries", "", table(stage2.sort_values("Avg R", ascending=False)), "",
     ]
+    if stage3 is not None and not stage3.empty:
+        lines += [
+            "## Stage 3: catalysts, daily trend and multi-day breakouts", "",
+            f"Earnings dates found for {info.get('earnings_tickers', 0)} of {info['tickers']} stocks. "
+            "D20/D252 = prior 20-day / 52-week high; 'swing' exits only at the stop, the target or after max days. "
+            "'Control R' = the same stocks entered on random days at the same time, risk and exits; "
+            "'Edge vs Control' is what the entry signal adds beyond the stocks' own drift.", "",
+            table(stage3.sort_values("Avg R", ascending=False)), "",
+        ]
     return "\n".join(lines)
 
 
@@ -405,6 +623,13 @@ def main(argv=None) -> int:
     dates = sorted({d["date"] for days in day_sets.values() for d in days})
     print(f"{len(day_sets)} stocks with data, {len(dates)} days")
 
+    daily = download_daily(list(day_sets) + [BENCHMARK])
+    spy_trend = spy_trend_context(daily_features(daily.get(BENCHMARK)))
+    earnings = download_earnings(list(day_sets))
+    for ticker, days in day_sets.items():
+        attach_daily(days, daily_features(daily.get(ticker)), earnings_sessions(earnings.get(ticker, []), dates))
+    print(f"daily bars for {len(daily)} symbols, earnings dates for {len(earnings)} stocks")
+
     live = [LIVE_OLD, LIVE_27NOV, LIVE_NOW] if args.bars == 5 else [
         replace(LIVE_27NOV, trigger="OR60", mode="close"), replace(LIVE_NOW, mode="close")]
     baselines, base_trades = run(day_sets, spy, live)
@@ -412,19 +637,20 @@ def main(argv=None) -> int:
     ranked = stage1[stage1["Trades"] >= 100].sort_values("Avg R", ascending=False)
     best = [Variant(**{k[1:]: row[k] for k in row.index if k.startswith("_")}) for _, row in ranked.head(3).iterrows()]
     stage2, trades2 = run(day_sets, spy, [v for base in best for v in refinement_variants(base)])
+    stage3, trades3 = run(day_sets, spy, idea_variants(args.bars), spy_trend=spy_trend, control=True)
 
     os.makedirs(args.out, exist_ok=True)
     info = {"tickers": len(day_sets), "days": len(dates), "first": dates[0] if dates else "", "last": dates[-1] if dates else "",
-            "source": source, "bars": args.bars}
+            "source": source, "bars": args.bars, "earnings_tickers": len(earnings)}
     with open(os.path.join(args.out, "daytrade_backtest.md"), "w", encoding="utf-8") as handle:
-        handle.write(report(stage1, stage2, baselines, info))
-    pd.concat([baselines, stage1, stage2]).to_csv(os.path.join(args.out, "variants.csv"), index=False)
-    pd.concat([base_trades, trades1, trades2]).to_csv(os.path.join(args.out, "trades.csv.gz"), index=False)
+        handle.write(report(stage1, stage2, baselines, info, stage3))
+    pd.concat([baselines, stage1, stage2, stage3]).to_csv(os.path.join(args.out, "variants.csv"), index=False)
+    pd.concat([base_trades, trades1, trades2, trades3]).to_csv(os.path.join(args.out, "trades.csv.gz"), index=False)
     print(open(os.path.join(args.out, "daytrade_backtest.md"), encoding="utf-8").read())
     summary_path = os.getenv("GITHUB_STEP_SUMMARY")
     if summary_path:
         with open(summary_path, "a", encoding="utf-8") as summary:
-            summary.write(report(stage1, stage2, baselines, info))
+            summary.write(report(stage1, stage2, baselines, info, stage3))
     return 0
 
 
