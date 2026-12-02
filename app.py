@@ -1,5 +1,6 @@
 import re
 from datetime import datetime
+from functools import partial
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
@@ -50,6 +51,7 @@ from daytrade_alerts import (
     TOP_N as DAYTRADE_TOP_N, fetch_published_alerts, summarize_daytrades,
     MAX_ALERTS_PER_DAY as DAYTRADE_MAX_PER_DAY, SPY_BLOCK_CHANGE,
 )
+from daytrade_page import add_live_columns, carried_open, chart_levels, triggers_for_day
 from largecap_scanner import (
     MAX_UNIVERSE as LARGECAP_UNIVERSE, MIN_DOLLAR_VOLUME as LARGECAP_MIN_DOLLAR_VOLUME,
     MIN_MARKET_CAP as LARGECAP_MIN_MARKET_CAP, cached_scan_daytrade_setups, get_largecap_universe,
@@ -128,6 +130,8 @@ INTRADAY_MODE = "Intra-Day (Scalp/Day Trade)"
 SMALLCAP_SCANNER = "Small-cap swing breakouts"
 DAYTRADE_SCANNER = "Large-cap day-trade breakouts"
 SCANNER_TAB = "Breakout Scanner"
+DAYTRADE_TAB = "Day Trading"
+DAYTRADE_ALERT_LEVELS = "Day-trade alert"
 TRACK_RECORD_TAB = "Track Record"
 JOURNAL_TAB = "Journal"
 
@@ -234,6 +238,23 @@ def load_daytrade_ticker():
         st.session_state.timeframe = "15m"
         st.session_state.main_view = DASHBOARD_TAB
         st.session_state.chart_levels_source = DAYTRADE_SCANNER
+
+
+def load_daytrade_alert(table_key: str, rows_key: str):
+    """Open the clicked day-trade trigger on the dashboard's 15-minute chart with its alert levels."""
+    selection = st.session_state.get(table_key)
+    rows = selection.selection.rows if selection else []
+    alert_rows = st.session_state.get(rows_key, [])
+    if rows and rows[0] < len(alert_rows):
+        row = alert_rows[rows[0]]
+        st.session_state.ticker_mode = "Custom Input"
+        st.session_state.custom_ticker = row["Ticker"]
+        st.session_state.custom_ticker_value = row["Ticker"]
+        st.session_state.analysis_mode = INTRADAY_MODE
+        st.session_state.timeframe = "15m"
+        st.session_state.main_view = DASHBOARD_TAB
+        st.session_state.chart_levels_source = DAYTRADE_ALERT_LEVELS
+        st.session_state.daytrade_alert_levels = chart_levels(row)
 
 
 def match_timeframe_to_horizon():
@@ -531,12 +552,123 @@ def render_daytrade_scanner() -> None:
     )
 
 
-dashboard_tab, scanner_tab, track_tab, journal_tab = st.tabs(
-    [DASHBOARD_TAB, SCANNER_TAB, TRACK_RECORD_TAB, JOURNAL_TAB], key="main_view", on_change="rerun"
+DAYTRADE_TRIGGER_COLUMNS = {
+    "Time": st.column_config.TextColumn("Time (NY)"),
+    "Ticker": st.column_config.TextColumn("Ticker"),
+    "AI Grade": st.column_config.TextColumn("AI"),
+    "Price": st.column_config.NumberColumn("Alert Price", format="$%.2f"),
+    "Now": st.column_config.NumberColumn("Now", format="$%.2f", help="Last price, refreshed every minute."),
+    "Live R": st.column_config.NumberColumn("Live R", format="%+.2f", help="Open trades: R at the last price, from the alert price."),
+    "Trigger": st.column_config.NumberColumn("Trigger", format="$%.2f", help="The prior day's high."),
+    "Stop": st.column_config.NumberColumn("Stop", format="$%.2f"),
+    "Target": st.column_config.NumberColumn("Target", format="$%.2f"),
+    "Risk %": st.column_config.NumberColumn("Risk", format="%.2f%%"),
+    "ATR %": st.column_config.NumberColumn("ATR", format="%.2f%%"),
+    "RVOL": st.column_config.NumberColumn("RVOL", format="%.1fx"),
+    "Adj Score": st.column_config.NumberColumn("Score", format="%.0f"),
+    "Change %": st.column_config.NumberColumn("Day", format="%+.2f%%"),
+    "Outcome": st.column_config.TextColumn("Status"),
+    "R": st.column_config.NumberColumn("R", format="%+.2f", help="Filled in by the evening recap."),
+    "Date": st.column_config.TextColumn("Alerted"),
+    "Earnings": st.column_config.TextColumn("Earnings"),
+    "AI Reason": st.column_config.TextColumn("AI note", width="large"),
+}
+
+
+def show_daytrade_triggers(rows: pd.DataFrame, table_key: str, rows_key: str, columns: list, prices: dict) -> None:
+    """One table of logged alerts; clicking a row opens the ticker on the dashboard."""
+    view = add_live_columns(rows, prices)
+    for column in ("AI Grade", "AI Reason", "Earnings", "Outcome"):
+        view[column] = view[column].fillna("")
+    view = view[columns]
+    st.session_state[rows_key] = rows.to_dict("records")
+    st.dataframe(
+        view,
+        key=table_key,
+        on_select=partial(load_daytrade_alert, table_key, rows_key),
+        selection_mode="single-row",
+        hide_index=True,
+        width="stretch",
+        height=min(39 * (len(view) + 1), 460),
+        column_config={column: DAYTRADE_TRIGGER_COLUMNS[column] for column in columns},
+    )
+
+
+def render_daytrade_page() -> None:
+    """Day Trading tab: the large-cap day-trade triggers the live rules logged today."""
+    title_col, button_col = st.columns([3, 1])
+    with title_col:
+        st.subheader("Large-Cap Day-Trade Triggers")
+        st.caption(
+            "The large-cap breakouts the live rules alerted today: a break of the prior day's high, an average daily "
+            f"range of at least {DAYTRADE_MIN_ATR_PCT:.1%}, from {DAYTRADE_FIRST_ALERT:%H:%M} New York, and none while "
+            f"SPY trades under its VWAP or is down {abs(SPY_BLOCK_CHANGE):.1f}% or more (at most {DAYTRADE_MAX_PER_DAY} a day). "
+            "Click a row to open the ticker on the Dashboard's 15-minute chart with its trigger, stop and target."
+        )
+    with button_col:
+        if st.button("Refresh", width="stretch", key="daytrade_page_refresh"):
+            load_daytrade_alerts.clear()
+            latest_closes.clear()
+
+    try:
+        alerts = load_daytrade_alerts()
+    except Exception as error:
+        st.error(f"Day-trade alerts unavailable: {error}")
+        return
+
+    today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    triggers, day = triggers_for_day(alerts, today)
+    carried = carried_open(alerts, day or today)
+    tickers = tuple(sorted(set(triggers["Ticker"]) | set(carried["Ticker"])))
+    try:
+        prices = latest_closes(tickers)
+    except Exception:
+        prices = {}
+
+    if day == today:
+        st.caption(f"{len(triggers)} trigger{'s' if len(triggers) != 1 else ''} today ({today}). "
+                   "The log updates every 15 minutes in the session; this page re-reads it every 15 minutes or on Refresh.")
+    elif day is not None:
+        st.info(
+            f"No triggers yet today. The first alerts can come at {DAYTRADE_FIRST_ALERT:%H:%M} New York, and on weak market "
+            f"days there may be none. Showing the last day with triggers, {day}."
+        )
+    else:
+        st.info("No day-trade alerts have been logged yet.")
+
+    if not triggers.empty:
+        show_daytrade_triggers(
+            triggers, "daytrade_page_table", "daytrade_page_rows",
+            ["Time", "Ticker", "AI Grade", "Price", "Now", "Live R", "Trigger", "Stop", "Target", "Risk %", "ATR %",
+             "RVOL", "Adj Score", "Outcome", "R", "Earnings", "AI Reason"],
+            prices,
+        )
+
+    if not carried.empty:
+        st.markdown(f"**Still open from earlier days ({len(carried)})**")
+        st.caption("A trade stays open until its stop or target, overnight only while in profit at the close.")
+        show_daytrade_triggers(
+            carried, "daytrade_page_open_table", "daytrade_page_open_rows",
+            ["Date", "Time", "Ticker", "AI Grade", "Price", "Now", "Live R", "Trigger", "Stop", "Target", "Outcome", "Earnings"],
+            prices,
+        )
+
+    st.caption(
+        "Live scan of every large cap near its trigger: Breakout Scanner tab, large-cap mode. Full history: Track Record tab. "
+        "Screening output is informational, not investment advice."
+    )
+
+
+dashboard_tab, daytrade_tab, scanner_tab, track_tab, journal_tab = st.tabs(
+    [DASHBOARD_TAB, DAYTRADE_TAB, SCANNER_TAB, TRACK_RECORD_TAB, JOURNAL_TAB], key="main_view", on_change="rerun"
 )
 
 # Only the open tab runs, so working in the scanner doesn't reload the dashboard's data (and vice versa)
 scan_results = st.session_state.scanner_results
+
+with daytrade_tab:
+    if daytrade_tab.open:
+        render_daytrade_page()
 
 with scanner_tab:
     scanner_mode = SMALLCAP_SCANNER
@@ -1035,7 +1167,13 @@ with dashboard_tab:
         scanner_row = None
         daytrade_results = st.session_state.daytrade_results
         daytrade_row = None
+        alert_levels = st.session_state.get("daytrade_alert_levels") or {}
         if (
+            st.session_state.get("chart_levels_source") == DAYTRADE_ALERT_LEVELS
+            and alert_levels.get("Ticker") == selected_ticker
+        ):
+            daytrade_row = alert_levels
+        elif (
             st.session_state.get("chart_levels_source") == DAYTRADE_SCANNER
             and daytrade_results is not None and not daytrade_results.empty
             and selected_ticker in set(daytrade_results["Ticker"])
@@ -1049,14 +1187,15 @@ with dashboard_tab:
                 ("Stop", "Stop", CHART_DOWN),
                 ("Target", "Target", CHART_UP),
                 ("VWAP", "VWAP (at scan)", CHART_INK),
+                ("Alert Price", "Alert", CHART_AMBER),
             ):
                 if daytrade_row.get(level) is None or pd.isna(daytrade_row.get(level)):
                     continue
                 fig.add_hline(
-                    y=daytrade_row[level], line_dash="dot" if level == "VWAP" else "dash", line_color=color, line_width=1,
+                    y=daytrade_row[level], line_dash="dot" if level in ("VWAP", "Alert Price") else "dash", line_color=color, line_width=1,
                     annotation_text=f"{label} {daytrade_row[level]:.2f}", annotation_font_color=color,
                     # VWAP usually sits close to the trigger, so its label goes on the other side.
-                    annotation_position="bottom left" if level == "VWAP" else "top right",
+                    annotation_position="bottom left" if level in ("VWAP", "Alert Price") else "top right",
                     row=1, col=1,
                 )
         if scanner_row:
