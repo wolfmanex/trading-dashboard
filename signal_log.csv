@@ -11,19 +11,19 @@ Scan Date,Ticker,Rank,Price,Pivot,Stop,Target,Reward/Risk,Breakout Score,IWM Tre
 2026-10-29,SHOE,1,14.45,14.35,13.18,18.5,3.55,65.7,Mixed,Yahoo screener,Stop,2026-10-29,14.7,2026-11-24,10.4,-2.83,-29.25,-5.03,C,HIGH,2026-11-24
 2026-11-03,YEXT,1,7.43,7.46,7.01,8.94,3.29,78.9,Mixed,Yahoo screener,Stop,2026-11-03,7.46,2026-11-20,7.01,-1.0,-6.03,-8.05,B,MEDIUM,2026-11-20
 2026-11-05,CXM,1,6.84,7.03,6.46,8.94,3.35,60.8,Mixed,Yahoo screener,Not triggered,,,,,,,,B,MEDIUM,2026-11-10
-2026-11-06,ESRT,1,5.3,5.35,4.9,6.77,3.16,67.6,Mixed,Yahoo screener,Open,2026-11-06,5.35,2026-12-18,5.32,-0.07,-0.56,-1.54,B,HIGH,2026-12-21
+2026-11-06,ESRT,1,5.3,5.35,4.9,6.77,3.16,67.6,Mixed,Yahoo screener,Open,2026-11-06,5.35,2026-12-21,5.44,0.2,1.68,-1.25,B,HIGH,2026-12-21
 2026-11-06,BL,4,33.67,35.27,32.54,44.64,3.43,57.9,Mixed,Yahoo screener,Not triggered,,,,,,,,B,HIGH,2026-11-06
 2026-11-10,MFIC,2,10.27,10.42,10.11,12.73,7.39,60.3,Mixed,Yahoo screener,Not triggered,,,,,,,,B,MEDIUM,2026-11-16
 2026-11-11,CXM,3,6.52,7.03,6.41,8.94,3.11,51.8,Mixed,Yahoo screener,Not triggered,,,,,,,,C,HIGH,2026-11-24
 2026-11-19,PDM,2,10.11,10.23,9.73,11.73,3.0,74.7,Mixed,Yahoo screener,Not triggered,,,,,,,,C,HIGH,2026-11-20
-2026-11-20,SWIM,3,7.97,8.51,7.69,10.98,3.04,56.7,Mixed,Yahoo screener,Open,2026-11-30,8.51,2026-12-18,8.77,0.32,3.06,-2.55,C,HIGH,2026-12-21
+2026-11-20,SWIM,3,7.97,8.51,7.69,10.98,3.04,56.7,Mixed,Yahoo screener,Open,2026-11-30,8.51,2026-12-21,8.66,0.18,1.76,-2.26,C,HIGH,2026-12-21
 2026-11-23,INN,1,7.23,7.47,7.09,9.3,4.82,82.6,Downtrend,Yahoo screener,Stop,2026-11-23,7.47,2026-12-02,6.58,-2.34,-11.91,7.92,C,HIGH,2026-12-02
 2026-11-23,XHR,2,21.51,22.61,21.44,27.47,4.15,68.0,Downtrend,Yahoo screener,Not triggered,,,,,,,,C,HIGH,2026-11-25
-2026-11-23,HLF,4,15.53,16.3,15.01,20.52,3.27,59.1,Downtrend,Yahoo screener,Open,2026-11-24,16.3,2026-12-18,17.85,1.2,9.51,0.4,C,HIGH,2026-12-21
+2026-11-23,HLF,4,15.53,16.3,15.01,20.52,3.27,59.1,Downtrend,Yahoo screener,Open,2026-11-24,16.3,2026-12-21,18.26,1.52,12.02,0.7,C,HIGH,2026-12-21
 2026-11-27,XHR,4,21.66,22.61,21.32,27.47,3.77,71.8,Downtrend,Yahoo screener,Stop,2026-12-07,22.61,2026-12-14,21.32,-1.0,-5.71,-5.41,B,HIGH,2026-12-14
 2026-12-04,CBRL,1,72.26,77.24,70.03,99.88,3.14,59.3,Mixed,Yahoo screener,Not triggered,,,,,,,,B,HIGH,2026-12-09
 2026-12-07,ENR,2,27.4,29.26,26.96,36.39,3.1,53.8,Downtrend,Yahoo screener,Not triggered,,,,,,,,B,MEDIUM,2026-12-07
 2026-12-08,ENR,2,27.02,29.26,26.95,37.14,3.42,52.5,Downtrend,Yahoo screener,Not triggered,,,,,,,,B,MEDIUM,2026-12-08
 2026-12-09,MFIC,1,9.68,10.42,9.68,12.73,3.12,63.6,Downtrend,Yahoo screener,Not triggered,,,,,,,,C,HIGH,2026-12-09
-2026-12-15,MNKD,1,4.2,4.39,3.97,5.69,3.1,74.2,Downtrend,Yahoo screener,Open,2026-12-18,4.39,2026-12-18,4.37,-0.05,-0.46,0.71,B,HIGH,2026-12-21
+2026-12-15,MNKD,1,4.2,4.39,3.97,5.69,3.1,74.2,Downtrend,Yahoo screener,Open,2026-12-18,4.39,2026-12-21,4.27,-0.29,-2.73,1.01,B,HIGH,2026-12-21
 2026-12-15,WEN,2,9.67,9.89,8.97,12.67,3.02,72.9,Downtrend,Yahoo screener,Waiting,,,,,,,,B,HIGH,2026-12-21
