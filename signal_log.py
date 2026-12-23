@@ -9,6 +9,7 @@ app reads it from there.
 import io
 from datetime import date
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -30,7 +31,10 @@ UNGRADED = "Ungraded"
 WAITING = "Waiting"            # not triggered yet, still inside the entry window
 NOT_TRIGGERED = "Not triggered"
 OPEN = "Open"
-FINAL_STATUSES = {NOT_TRIGGERED, "Stop", "Target", "Time exit"}
+DELISTED = "Delisted"          # open trade whose prices stopped (takeover, delisting): closed at the last price
+NO_DATA = "No data"            # waiting signal whose prices stopped before it could trigger
+FINAL_STATUSES = {NOT_TRIGGERED, NO_DATA, "Stop", "Target", "Time exit", DELISTED}
+STALE_DAYS = 5                 # trading days a live signal's prices may lag the benchmark's before it is closed
 LIVE_STATUSES = {WAITING, OPEN}
 
 
@@ -165,23 +169,84 @@ def benchmark_return(benchmark_close: pd.Series, entry_date: str, exit_date: str
     return round((float(end.iloc[-1]) / float(start.iloc[-1]) - 1) * 100, 2)
 
 
+def _last_bar_date(prices) -> pd.Timestamp | None:
+    """Date of the last bar with a usable close (a delisted ticker comes back empty or all NaN).
+
+    Takes an OHLC frame or a close series.
+    """
+    if prices is None or prices.empty:
+        return None
+    if isinstance(prices, pd.DataFrame):
+        if "Close" not in prices:
+            return None
+        prices = prices["Close"]
+    closes = pd.to_numeric(prices, errors="coerce").dropna()
+    if closes.empty:
+        return None
+    return pd.Timestamp(closes.index.max()).tz_localize(None).normalize()
+
+
+def _trading_days_between(start, end) -> int:
+    return int(np.busday_count(pd.Timestamp(start).date(), pd.Timestamp(end).date()))
+
+
+def _close_stale_signal(row: pd.Series, last_bar: pd.Timestamp | None, market_date: pd.Timestamp | None) -> dict | None:
+    """Final status for a live signal whose prices stopped while the market (the benchmark) kept trading.
+
+    An open trade is closed as Delisted at its last known price, keeping its R; a waiting signal that
+    lost its prices before it could trigger becomes No data. Without benchmark bars nothing is closed,
+    so a general data outage can't finish every signal at once.
+    """
+    if market_date is None:
+        return None
+    if row["Status"] == OPEN and pd.notna(row["Exit Date"]):
+        last = max(filter(None, [last_bar, pd.Timestamp(row["Exit Date"])]))
+        if _trading_days_between(last, market_date) >= STALE_DAYS:
+            return {"Status": DELISTED}
+        return None
+    if row["Status"] == WAITING:
+        last = last_bar or pd.Timestamp(row["Scan Date"])
+        window_end = max(last, pd.Timestamp(row["Scan Date"]))
+        if _trading_days_between(window_end, market_date) >= ENTRY_WINDOW + STALE_DAYS:
+            return {"Status": NO_DATA}
+    return None
+
+
 def update_outcomes(log: pd.DataFrame, price_frames: dict, benchmark_close: pd.Series = None, today: date = None) -> pd.DataFrame:
-    """Re-evaluate every live signal with fresh daily bars; finished signals are left as they are."""
+    """Re-evaluate every live signal with fresh daily bars; finished signals are left as they are.
+
+    Missing prices never undo a trade: when a ticker's bars stop coming back (a takeover or delisting),
+    an open trade keeps its last result, and once the benchmark has traded STALE_DAYS more days the
+    trade is closed as Delisted at its last price.
+    """
     if log.empty:
         return log
     log = log.copy().astype({column: object for column in LOG_COLUMNS})
     updated = pd.Timestamp(today or date.today()).strftime("%Y-%m-%d")
+    market_date = _last_bar_date(benchmark_close)
     for index, row in log[log["Status"].isin(LIVE_STATUSES)].iterrows():
         frame = price_frames.get(row["Ticker"])
-        if frame is None or frame.empty:
-            continue
-        result = evaluate_signal(frame, row["Scan Date"], float(row["Pivot"]), float(row["Stop"]), float(row["Target"]))
-        if "Entry Date" in result:
-            result["IWM %"] = benchmark_return(benchmark_close, result["Entry Date"], result["Exit Date"])
-        for column in ["Entry Date", "Entry", "Exit Date", "Exit", "R", "Return %", "IWM %"]:
-            log.at[index, column] = result.get(column)
-        log.at[index, "Status"] = result["Status"]
-        log.at[index, "Updated"] = updated
+        last_bar = _last_bar_date(frame)
+        result = None
+        if last_bar is not None:
+            result = evaluate_signal(frame, row["Scan Date"], float(row["Pivot"]), float(row["Stop"]), float(row["Target"]))
+            lost_trade = row["Status"] == OPEN and pd.notna(row["Exit Date"]) and (
+                "Entry Date" not in result or result["Exit Date"] < row["Exit Date"]
+            )
+            if lost_trade:
+                result = None   # fewer bars than last time: keep the trade as it was logged
+        if result is not None:
+            if "Entry Date" in result:
+                result["IWM %"] = benchmark_return(benchmark_close, result["Entry Date"], result["Exit Date"])
+            for column in ["Entry Date", "Entry", "Exit Date", "Exit", "R", "Return %", "IWM %"]:
+                log.at[index, column] = result.get(column)
+            log.at[index, "Status"] = result["Status"]
+            log.at[index, "Updated"] = updated
+        if log.at[index, "Status"] in LIVE_STATUSES:
+            stale = _close_stale_signal(log.loc[index], last_bar, market_date)
+            if stale is not None:
+                log.at[index, "Status"] = stale["Status"]
+                log.at[index, "Updated"] = updated
     return log
 
 
@@ -189,7 +254,7 @@ def summarize_log(log: pd.DataFrame, max_rank: int = None) -> dict:
     """Track-record summary: signal counts by status plus win rate and R for closed trades."""
     if max_rank is not None and not log.empty:
         log = log[pd.to_numeric(log["Rank"], errors="coerce") <= max_rank]
-    triggered = log[~log["Status"].isin({WAITING, NOT_TRIGGERED})].copy() if not log.empty else log
+    triggered = log[~log["Status"].isin({WAITING, NOT_TRIGGERED, NO_DATA})].copy() if not log.empty else log
     if not triggered.empty:
         triggered = triggered.rename(columns={"Status": "Outcome"})
         triggered["R"] = pd.to_numeric(triggered["R"], errors="coerce")

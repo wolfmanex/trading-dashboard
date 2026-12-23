@@ -9,7 +9,7 @@ import pandas as pd
 
 import scheduled_scan
 from signal_log import (
-    LOG_COLUMNS, NOT_TRIGGERED, OPEN, WAITING, append_signals, benchmark_return, empty_log,
+    DELISTED, LOG_COLUMNS, NO_DATA, NOT_TRIGGERED, OPEN, WAITING, append_signals, benchmark_return, empty_log,
     evaluate_signal, read_log, summarize_by_grade, summarize_log, update_outcomes,
 )
 
@@ -112,6 +112,54 @@ class UpdateOutcomesTests(unittest.TestCase):
         self.assertEqual(updated.at["BBB", "Status"], WAITING)  # no prices: left alone
         self.assertEqual(updated.at["CCC", "Status"], "Stop")
         self.assertEqual(updated.at["CCC", "R"], -1.0)
+
+    def open_trade_log(self):
+        """One signal scanned 2026-10-05 that triggers that day and is still open at 10.4 on 10-06."""
+        log = append_signals(empty_log(), scan_results(["WWW"]), date(2026, 10, 5))
+        frames = {"WWW": bars([FLAT, FLAT, (9.8, 10.2, 9.7, 10.1), (10.1, 10.5, 10.0, 10.4)])}
+        iwm = bars([(100, 100, 100, 100)] * 4)["Close"]
+        log = update_outcomes(log, frames, iwm, today=date(2026, 10, 8))
+        self.assertEqual(log.at[0, "Status"], OPEN)
+        return log
+
+    def test_missing_prices_keep_an_open_trade(self):
+        log = self.open_trade_log()
+        iwm = bars([(100, 100, 100, 100)] * 6)["Close"]
+        empty = pd.DataFrame({"Open": [None], "High": [None], "Low": [None], "Close": [None]},
+                             index=pd.to_datetime(["2026-10-09"]))
+        for frames in ({}, {"WWW": pd.DataFrame()}, {"WWW": empty}, {"WWW": bars([FLAT, FLAT])}):
+            updated = update_outcomes(log, frames, iwm, today=date(2026, 10, 9))
+            self.assertEqual(updated.at[0, "Status"], OPEN)
+            self.assertEqual(updated.at[0, "Entry Date"], "2026-10-05")
+            self.assertEqual(updated.at[0, "Exit Date"], "2026-10-06")
+            self.assertEqual(updated.at[0, "Exit"], 10.4)
+
+    def test_open_trade_whose_prices_stop_is_closed_as_delisted_at_the_last_price(self):
+        log = self.open_trade_log()
+        iwm = bars([(100, 100, 100, 100)] * 7)["Close"]   # market trades on to 10-09: 3 days after the last bar
+        self.assertEqual(update_outcomes(log, {}, iwm, today=date(2026, 10, 9)).at[0, "Status"], OPEN)
+        iwm = bars([(100, 100, 100, 100)] * 9)["Close"]   # to 10-13: 5 trading days without prices
+        closed = update_outcomes(log, {}, iwm, today=date(2026, 10, 15))
+        self.assertEqual(closed.at[0, "Status"], DELISTED)
+        self.assertEqual(closed.at[0, "Exit"], 10.4)
+        self.assertEqual(closed.at[0, "Updated"], "2026-10-15")
+        summary = summarize_log(closed)
+        self.assertEqual(summary["trades"], 1)
+        self.assertEqual(summary["still_open"], 0)
+        # finished: later runs leave it alone, and without benchmark prices nothing is closed
+        self.assertEqual(update_outcomes(closed, {}, iwm).at[0, "Status"], DELISTED)
+        self.assertEqual(update_outcomes(log, {}, None, today=date(2026, 10, 15)).at[0, "Status"], OPEN)
+
+    def test_waiting_signal_without_prices_ends_as_no_data_after_the_entry_window(self):
+        log = append_signals(empty_log(), scan_results(["ZZZ"]), date(2026, 10, 5))
+        iwm = bars([(100, 100, 100, 100)] * 12, start="2026-10-05")
+        self.assertEqual(update_outcomes(log, {}, iwm).at[0, "Status"], WAITING)
+        iwm = bars([(100, 100, 100, 100)] * 16, start="2026-10-05")
+        updated = update_outcomes(log, {}, iwm)
+        self.assertEqual(updated.at[0, "Status"], NO_DATA)
+        summary = summarize_log(updated)
+        self.assertEqual(summary["trades"], 0)
+        self.assertEqual(summary["still_open"], 0)
 
     def test_benchmark_return_covers_the_holding_days(self):
         closes = bars([(0, 0, 0, 100), (0, 0, 0, 104), (0, 0, 0, 110)])["Close"]
