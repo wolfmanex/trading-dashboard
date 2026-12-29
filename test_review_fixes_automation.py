@@ -155,6 +155,7 @@ class TelegramChunkTests(unittest.TestCase):
 
     def test_send_telegram_posts_each_chunk(self):
         with mock.patch.object(scheduled_scan.requests, "post") as post:
+            post.return_value.status_code = 200
             scheduled_scan.send_telegram("t", "c", "\n".join(["z" * 3000] * 3))
         self.assertEqual(post.call_count, 3)
 
