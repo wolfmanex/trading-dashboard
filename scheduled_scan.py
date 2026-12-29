@@ -12,6 +12,7 @@ import argparse
 import os
 import re
 import sys
+import time
 from datetime import datetime, timedelta
 from html import escape
 from zoneinfo import ZoneInfo
@@ -132,14 +133,35 @@ def telegram_chunks(html: str, limit: int = TELEGRAM_LIMIT) -> list:
     return chunks
 
 
+TELEGRAM_ATTEMPTS = 3
+TELEGRAM_RETRY_WAIT_SECONDS = 5
+
+
+def _post_telegram_chunk(token: str, chat_id: str, chunk: str) -> None:
+    """Post one message, retrying network errors, 429 and 5xx answers a few times before giving up."""
+    for attempt in range(1, TELEGRAM_ATTEMPTS + 1):
+        try:
+            response = requests.post(
+                TELEGRAM_URL.format(token=token),
+                json={"chat_id": chat_id, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True},
+                timeout=20,
+            )
+        except (requests.ConnectionError, requests.Timeout) as error:
+            if attempt == TELEGRAM_ATTEMPTS:
+                raise
+            print(f"Telegram send failed ({error}); retrying, attempt {attempt + 1} of {TELEGRAM_ATTEMPTS}.")
+        else:
+            retryable = response.status_code == 429 or response.status_code >= 500
+            if not retryable or attempt == TELEGRAM_ATTEMPTS:
+                response.raise_for_status()
+                return
+            print(f"Telegram answered {response.status_code}; retrying, attempt {attempt + 1} of {TELEGRAM_ATTEMPTS}.")
+        time.sleep(TELEGRAM_RETRY_WAIT_SECONDS * attempt)
+
+
 def send_telegram(token: str, chat_id: str, html: str) -> None:
     for chunk in telegram_chunks(html):
-        response = requests.post(
-            TELEGRAM_URL.format(token=token),
-            json={"chat_id": chat_id, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True},
-            timeout=20,
-        )
-        response.raise_for_status()
+        _post_telegram_chunk(token, chat_id, chunk)
 
 
 def download_outcome_prices(log: pd.DataFrame) -> tuple:
@@ -224,9 +246,14 @@ def main(argv=None) -> int:
     token, chat_id = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if token and chat_id:
         send_telegram(token, chat_id, html)
-        if brief:
-            send_telegram(token, chat_id, brief)
         print("Sent to Telegram.")
+        if brief:
+            # The scan list is already out, so a failed brief shouldn't fail the job: a failed run
+            # lets the backup schedule scan again and send the list a second time.
+            try:
+                send_telegram(token, chat_id, brief)
+            except requests.RequestException as error:
+                print(f"::warning::AI morning brief not sent to Telegram: {error}")
     else:
         print("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set; results are in the job summary only.")
     # The alerts went out, but fail the job so a broken signal log gets noticed.
